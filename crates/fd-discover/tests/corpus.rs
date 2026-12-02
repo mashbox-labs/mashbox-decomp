@@ -132,15 +132,14 @@ fn the_lifter_accepts_every_graph() {
     }
 }
 
-/// AArch64 images are refused with an error that says so.
+/// AArch64 Mach-O images are discovered without panicking.
 #[test]
-fn other_architectures_are_refused() {
+fn arm64_macho_is_discovered() {
     let corpus = skip_without_corpus!();
     for binary in binaries_for(&corpus, Target::MachoArm64, &[Tier::Small]) {
         let image = open(&binary.path);
-        let error = fd_discover::discover(&image, &fd_discover::Options::default()).expect_err("arm64");
-        assert_eq!(error, fd_discover::DiscoverError::UnsupportedArch(fd_image::Arch::Aarch64));
-        assert!(error.to_string().contains("unsupported architecture"));
+        let program = fd_discover::discover(&image, &fd_discover::Options::default()).expect("arm64");
+        assert!(program.num_functions() > 0, "{}: no functions discovered", binary.name);
     }
 }
 

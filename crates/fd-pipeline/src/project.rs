@@ -411,6 +411,9 @@ fn instruction_start(image: &Image, program: &Program, id: FuncId, va: u64) -> b
     use iced_x86::{Decoder, DecoderOptions};
     let f = program.function(id);
     let Some((start, end)) = f.block_ranges().find(|(s, e)| s.0 <= va && va < e.0) else { return false };
+    if image.arch() == fd_image::Arch::Aarch64 {
+        return (va - start.0).is_multiple_of(4);
+    }
     let Some(bytes) = image.bytes_from(start.0) else { return false };
     let len = ((end.0 - start.0) as usize).min(bytes.len());
     let mut decoder = Decoder::with_ip(64, &bytes[..len], start.0, DecoderOptions::NONE);
@@ -451,6 +454,27 @@ pub fn fingerprint(image: &Image, program: &Program, id: FuncId) -> (String, u64
     for (start, end) in f.block_ranges() {
         let Some(bytes) = image.bytes_from(start.0) else { continue };
         let len = ((end.0 - start.0) as usize).min(bytes.len());
+        if image.arch() == fd_image::Arch::Aarch64 {
+            let mut off = 0usize;
+            while off + 4 <= len {
+                let raw = u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]);
+                let op = fd_arm64::decode(raw, start.0 + off as u64).op;
+                // Mask PC-relative displacements (B/BL/B.cond/CBZ/TBZ/ADR/ADRP/LDR literal).
+                let masked = match op {
+                    fd_arm64::Op::B { .. } | fd_arm64::Op::Bl { .. } => raw & 0xfc00_0000,
+                    fd_arm64::Op::Adr { .. } | fd_arm64::Op::Adrp { .. } => raw & 0x9f00_001f,
+                    fd_arm64::Op::BCond { .. }
+                    | fd_arm64::Op::Cbz { .. }
+                    | fd_arm64::Op::LdrLit { .. }
+                    | fd_arm64::Op::LdrLitFp { .. } => raw & 0xff00_001f,
+                    fd_arm64::Op::Tbz { .. } => raw & 0xfff8_001f,
+                    _ => raw,
+                };
+                mix(u64::from(masked));
+                off += 4;
+            }
+            continue;
+        }
         let mut decoder = Decoder::with_ip(64, &bytes[..len], start.0, DecoderOptions::NONE);
         while decoder.can_decode() {
             let i = decoder.decode();

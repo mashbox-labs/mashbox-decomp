@@ -215,6 +215,8 @@ pub(crate) struct Diff {
     /// A record that anchors or types something changed (`sig`, a parameter's or a global's
     /// `type`, a field record).
     pub types: bool,
+    /// Imported C register/constant definitions (`defs.jsonl`) changed.
+    pub defs: bool,
 }
 
 /// The records that differ between `old` and `new` (the line that set them aside).
@@ -253,6 +255,12 @@ pub(crate) fn diff(old: Option<&Project>, new: Option<&Project>) -> Diff {
     }
     for (key, _) in b.iter().filter(|(k, _)| !a.contains_key(k)) {
         note(&key.0, key.1);
+    }
+    let empty_defs = fd_project::DefTable::default();
+    let old_defs = old.map_or(&empty_defs, |p| &p.defs);
+    let new_defs = new.map_or(&empty_defs, |p| &p.defs);
+    if old_defs != new_defs {
+        out.defs = true;
     }
     out
 }

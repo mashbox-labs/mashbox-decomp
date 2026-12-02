@@ -218,7 +218,7 @@ pub(crate) fn write_library_prototype(
     let Some(decl) = library.lookup_c_name(name.name) else { return };
     out.push_str(" * library prototype (fd-libdata, likely): ");
     comment(out, library.declaration(decl));
-    match session.imports.recognised_agrees(id, summary, session.abi()) {
+    match session.imports.recognised_agrees(id, summary, session.isa(), session.abi()) {
         Ok(()) => out.push_str("; its C types go to the calls\n"),
         Err(why) => {
             out.push_str("; not used: ");
@@ -418,14 +418,18 @@ pub(crate) fn write_header(
                     let _ = write!(out, "{target}");
                 }
             },
-            // `jmp [rip+slot]` is 6 bytes, 7 with a REX prefix.
-            None => match [6, 7].iter().find_map(|&n| names.import_at(Va(block.end.0.wrapping_sub(n)))) {
-                Some(import) => {
-                    import_name(out, names, import);
-                    out.push_str(" (import)");
+            // `jmp [rip+slot]` is 6 bytes, 7 with a REX prefix; arm64 `br`/`braa` is 4 bytes.
+            None => {
+                let offsets: &[u64] =
+                    if session.image().arch() == fd_image::Arch::Aarch64 { &[4] } else { &[6, 7] };
+                match offsets.iter().find_map(|&n| names.import_at(Va(block.end.0.wrapping_sub(n)))) {
+                    Some(import) => {
+                        import_name(out, names, import);
+                        out.push_str(" (import)");
+                    }
+                    None => out.push_str("(through a pointer)"),
                 }
-                None => out.push_str("(through a pointer)"),
-            },
+            }
         }
         out.push('\n');
     }
@@ -567,31 +571,57 @@ pub fn disassemble(session: &Session, id: FuncId, out: &mut String) -> Result<()
                 &[]
             }
         };
-        let mut decoder = Decoder::with_ip(64, bytes, block.start.0, DecoderOptions::NONE);
-        while decoder.can_decode() {
-            decoder.decode_out(&mut instruction);
-            line.clear();
-            formatter.format(&instruction, &mut line);
-            let at = (instruction.ip() - block.start.0) as usize;
-            let raw = bytes.get(at..at + instruction.len()).unwrap_or(&[]);
-            let _ = write!(out, "  {:#x}  ", instruction.ip());
-            for b in raw {
-                let _ = write!(out, "{b:02x}");
+        if image.arch() == fd_image::Arch::Aarch64 {
+            let mut off = 0usize;
+            while off < bytes.len() {
+                let pc = block.start.0.wrapping_add(off as u64);
+                let Some(raw_bytes) = bytes.get(off..off + 4) else { break };
+                let raw = u32::from_le_bytes([raw_bytes[0], raw_bytes[1], raw_bytes[2], raw_bytes[3]]);
+                let ins = fd_arm64::decode(raw, pc);
+                line.clear();
+                fd_arm64::format_inst(&ins, &mut line);
+                let _ = write!(out, "  {pc:#x}  {raw:08x}        {line}");
+                let va = Va(pc);
+                if let Some(import) = names.import_at(va) {
+                    let _ = write!(out, "    ; {import}");
+                } else if let Some(name) = graph
+                    .all_calls()
+                    .iter()
+                    .find(|c| c.va == va)
+                    .and_then(|call| call.target.and_then(|t| names.function_at(t)))
+                {
+                    let _ = write!(out, "    ; {name}");
+                }
+                out.push('\n');
+                off += 4;
             }
-            let pad = 24usize.saturating_sub(raw.len() * 2);
-            let _ = write!(out, "{:pad$}{line}", "");
-            let va = Va(instruction.ip());
-            if let Some(import) = names.import_at(va) {
-                let _ = write!(out, "    ; {import}");
-            } else if let Some(name) = graph
-                .all_calls()
-                .iter()
-                .find(|c| c.va == va)
-                .and_then(|call| call.target.and_then(|t| names.function_at(t)))
-            {
-                let _ = write!(out, "    ; {name}");
+        } else {
+            let mut decoder = Decoder::with_ip(64, bytes, block.start.0, DecoderOptions::NONE);
+            while decoder.can_decode() {
+                decoder.decode_out(&mut instruction);
+                line.clear();
+                formatter.format(&instruction, &mut line);
+                let at = (instruction.ip() - block.start.0) as usize;
+                let raw = bytes.get(at..at + instruction.len()).unwrap_or(&[]);
+                let _ = write!(out, "  {:#x}  ", instruction.ip());
+                for b in raw {
+                    let _ = write!(out, "{b:02x}");
+                }
+                let pad = 24usize.saturating_sub(raw.len() * 2);
+                let _ = write!(out, "{:pad$}{line}", "");
+                let va = Va(instruction.ip());
+                if let Some(import) = names.import_at(va) {
+                    let _ = write!(out, "    ; {import}");
+                } else if let Some(name) = graph
+                    .all_calls()
+                    .iter()
+                    .find(|c| c.va == va)
+                    .and_then(|call| call.target.and_then(|t| names.function_at(t)))
+                {
+                    let _ = write!(out, "    ; {name}");
+                }
+                out.push('\n');
             }
-            out.push('\n');
         }
         let block_id = fd_core::FgBlock::from_u32(index as u32);
         let _ = write!(out, "  end: {}", end_name(&block.end_kind));
@@ -653,6 +683,13 @@ fn end_name(end: &BlockEnd) -> &'static str {
 /// Appends a summary of the image: format, sections, imports, hints, debug pointers.
 pub fn image_info(image: &Image, out: &mut String) {
     let _ = writeln!(out, "format       {:?}, {:?}, ABI {:?}", image.format(), image.arch(), image.abi());
+    if image.is_relocatable_object() {
+        let _ = writeln!(out, "kind         relocatable object (ET_REL)");
+    } else if let Some(subsys) = image.pe_subsystem()
+        && subsys == 1
+    {
+        let _ = writeln!(out, "subsystem    native (Windows kernel driver)");
+    }
     let toolchain = image.toolchain();
     let _ = writeln!(out, "compiler     {} ({})", toolchain.compiler.name(), toolchain.evidence);
     let _ = writeln!(out, "image base   {:#x}", image.image_base());
@@ -722,6 +759,17 @@ pub fn image_info(image: &Image, out: &mut String) {
         let _ = writeln!(out, "uuid         {uuid}");
     }
     let _ = writeln!(out, "dwarf        {}", if debug.has_dwarf { "yes" } else { "no" });
+    let modinfo = image.modinfo();
+    if modinfo.len() > 0 {
+        let _ = writeln!(out, "modinfo      {} entries", modinfo.len());
+        for key in ["name", "version", "license", "description", "author", "vermagic", "depends"] {
+            if let Some(val) = image.modinfo_value(key)
+                && !val.is_empty()
+            {
+                let _ = writeln!(out, "  {key:<11} {val}");
+            }
+        }
+    }
     for warning in image.warnings() {
         let _ = writeln!(out, "warning      {warning}");
     }
@@ -808,7 +856,7 @@ pub(crate) fn write_interface(
         out.push_str(if i.params.is_empty() { "..." } else { ", ..." });
     }
     out.push_str(")  [parameters ");
-    params_status(out, i);
+    params_status(out, i, session.isa());
     out.push_str("; result ");
     out.push_str(if result.kind == ResultKind::Unknown { "undecided" } else { result.evidence.name() });
     out.push_str(if result.forwarded { ", forwarded from a callee" } else { "" });
@@ -855,7 +903,7 @@ pub(crate) fn write_interface(
 /// `proven` (every parameter is read, and the summary reads no other argument register), `likely`
 /// (some parameter is a heuristic), and `at least these (...)` when the summary reads argument
 /// registers the list leaves out, with where they go.
-pub(crate) fn params_status(out: &mut String, i: &fd_analysis::interface::Interface) {
+pub(crate) fn params_status(out: &mut String, i: &fd_analysis::interface::Interface, isa: &fd_ir::IsaDesc) {
     use fd_analysis::interface::{
         EXTRA_CALL, EXTRA_INDIRECT_CALL, EXTRA_JUMP, EXTRA_OTHER, EXTRA_TAIL_CALL, Evidence,
     };
@@ -888,7 +936,7 @@ pub(crate) fn params_status(out: &mut String, i: &fd_analysis::interface::Interf
         if n > 0 {
             out.push_str(", ");
         }
-        out.push_str(fd_x86::ISA.reg_name(reg));
+        out.push_str(isa.reg_name(reg));
     }
     out.push(')');
 }

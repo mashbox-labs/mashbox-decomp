@@ -29,9 +29,13 @@ struct Command {
     run: fn(&Args) -> Result<ExitCode, Failure>,
 }
 
-/// Positional arguments after FILE that a command takes (`annotate FILE func 0x1234`).
+/// Positional arguments after FILE that a command takes (`annotate FILE func 0x1234`, `diff A B`).
 fn extra_positionals(command: &Command) -> usize {
-    if command.name == "annotate" { 3 } else { 0 }
+    match command.name {
+        "annotate" => 3,
+        "diff" => 1,
+        _ => 0,
+    }
 }
 
 const JOBS: (&str, bool) = ("--jobs", true);
@@ -469,24 +473,57 @@ const COMMANDS: &[Command] = &[
         run: project::cmd_compact,
     },
     Command {
+        name: "defs",
+        usage: "defs FILE [--name SUBSTR] [--value VAL] [--group GRP] [--json] [--project DIR]",
+        about: "Lists imported C register/constant #define definitions from the project's defs.jsonl.\n\
+                Filter by --name (case-insensitive substring), --value (exact hex or decimal constant),\n\
+                or --group. Import headers with `fast-decomp annotate FILE defs --header PATH.h`.",
+        flags: &[
+            ("--name", true),
+            ("--value", true),
+            ("--group", true),
+            ("--json", false),
+            PROJECT,
+            NO_PROJECT,
+            FORCE,
+            JOBS,
+            PDB,
+            NO_DEBUG,
+            NO_LIBSIG,
+            COMPILER,
+            LIBSIG,
+            NO_CLASS_METADATA,
+        ],
+        run: project::cmd_defs,
+    },
+    Command {
         name: "annotate",
-        usage: "annotate FILE (func ADDR | global ADDR | line ADDR | field STRUCT OFFSET | param FUNC N | frame FUNC OFFSET | types)\n\
+        usage: "annotate FILE (func ADDR | global ADDR | line ADDR | field STRUCT OFFSET | param FUNC N | frame FUNC OFFSET | types | defs)\n\
                 [--name NAME] [--sig PROTOTYPE] [--type TYPE] [--comment TEXT] [--decl C] [--delete]\n\
+                [--header FILE | --dir DIR] [--prefix PREFIX] [--group GROUP] [--include-small]\n\
                 [--by WHO] [--note WHY] [--json] [--dry-run]\n\
          or: annotate FILE --batch RECORDS.jsonl [--json] [--dry-run]",
         about: "Adds records to the project after validating them against the binary: the address is\n\
                 a function, an instruction, a global; the C reads against types.h; a name is a free\n\
                 identifier (else the error says what it collides with and suggests another). Writes\n\
                 nothing that does not validate. `types --decl \"struct X {...};\"` appends declarations to\n\
-                types.h. --batch reads one record per line (the annotations.jsonl format; `--batch -`:\n\
-                standard input): the valid ones are written, each line gets its result. --dry-run\n\
-                validates without writing. Exit code 1 when a record was refused.",
+                types.h. `defs (--header FILE | --dir DIR) [--prefix P] [--group G] [--include-small]`\n\
+                imports C `#define` register/constant headers into defs.jsonl so non-trivial integer\n\
+                constants print with inline `/* NAME */` comments. --batch reads one record per line\n\
+                (the annotations.jsonl format; `--batch -`: standard input): the valid ones are written,\n\
+                each line gets its result. --dry-run validates without writing. Exit code 1 when a record\n\
+                was refused.",
         flags: &[
             ("--name", true),
             ("--sig", true),
             ("--type", true),
             ("--comment", true),
             ("--decl", true),
+            ("--header", true),
+            ("--dir", true),
+            ("--prefix", true),
+            ("--group", true),
+            ("--include-small", false),
             ("--delete", false),
             ("--by", true),
             ("--note", true),
@@ -504,6 +541,221 @@ const COMMANDS: &[Command] = &[
             NO_CLASS_METADATA,
         ],
         run: project::cmd_annotate,
+    },
+    Command {
+        name: "search-const",
+        usage: "search-const FILE (--value N | --min N --max N) [--function NAME] [--name SUBSTR] [--kind imm|disp|mem_disp] [--limit N] [--json] [--jobs N]",
+        about: "Searches all decoded instructions (and folded read-only scalars) for integer immediates\n\
+                or displacements: an exact --value (hex or decimal) or an inclusive --min..--max range.\n\
+                --function restricts to one function; --name restricts to functions whose name contains\n\
+                SUBSTR (case-insensitive); --kind keeps only imm, disp or mem_disp.",
+        flags: &[
+            ("--value", true),
+            ("--min", true),
+            ("--max", true),
+            ("--function", true),
+            ("--name", true),
+            ("--kind", true),
+            ("--limit", true),
+            ("--json", false),
+            JOBS,
+            PDB,
+            NO_DEBUG,
+            NO_LIBSIG,
+            COMPILER,
+            LIBSIG,
+            NO_CLASS_METADATA,
+            PROJECT,
+            NO_PROJECT,
+            FORCE,
+        ],
+        run: cmd_search_const,
+    },
+    Command {
+        name: "search-bytes",
+        usage: "search-bytes FILE --pattern HEX [--section NAME] [--exec-only] [--limit N] [--json] [--jobs N]",
+        about: "Scans mapped sections for a masked hex byte pattern (e.g. \"48 8B 05 ?? ?? ?? ?? 81\").\n\
+                Reports match address, section, owning function (when inside one) and matched bytes.",
+        flags: &[
+            ("--pattern", true),
+            ("--section", true),
+            ("--exec-only", false),
+            ("--limit", true),
+            ("--json", false),
+            JOBS,
+            PDB,
+            NO_DEBUG,
+            NO_LIBSIG,
+            COMPILER,
+            LIBSIG,
+            NO_CLASS_METADATA,
+            PROJECT,
+            NO_PROJECT,
+            FORCE,
+        ],
+        run: cmd_search_bytes,
+    },
+    Command {
+        name: "read-mem",
+        usage: "read-mem FILE --address VA [--length N] [--format hex|u8|u16|u32|u64|ptrs|ascii|utf16] [--json] [--jobs N]",
+        about: "Reads raw mapped bytes from the binary image at VA (default 64 bytes, max 4096).\n\
+                --format ptrs reads aligned 64-bit pointers and resolves targets against functions,\n\
+                imports, symbols and strings.",
+        flags: &[
+            ("--address", true),
+            ("--length", true),
+            ("--format", true),
+            ("--json", false),
+            JOBS,
+            PDB,
+            NO_DEBUG,
+            NO_LIBSIG,
+            COMPILER,
+            LIBSIG,
+            NO_CLASS_METADATA,
+            PROJECT,
+            NO_PROJECT,
+            FORCE,
+        ],
+        run: cmd_read_mem,
+    },
+    Command {
+        name: "hw-scan",
+        usage: "hw-scan FILE [--limit N] [--json] [--jobs N]",
+        about: "One-shot hardware, GPU, FPGA and kernel driver surface map: groups calls to MMIO/PCI/\n\
+                DMA/IRQ/IOCTL/firmware/GPU APIs, base+large-displacement MMIO offset clusters, IOCTL/\n\
+                dispatch command candidates, and function-pointer / PCI-ID data tables.",
+        flags: &[
+            ("--limit", true),
+            ("--json", false),
+            JOBS,
+            PDB,
+            NO_DEBUG,
+            NO_LIBSIG,
+            COMPILER,
+            LIBSIG,
+            NO_CLASS_METADATA,
+            PROJECT,
+            NO_PROJECT,
+            FORCE,
+        ],
+        run: cmd_hw_scan,
+    },
+    Command {
+        name: "decompile-tree",
+        usage: "decompile-tree FILE (--function NAME | --address VA) [--depth N] [--direction callees|callers|both] [--max-functions N] [--max-bytes N] [--include-library] [--rank-by activity|bfs] [--json] [--jobs N]",
+        about: "Walks the call tree N layers deep (default 2, max 5), scores branches by activity/signal\n\
+                density, prints an indented ASCII call-tree heatmap and bundles multi-layer C\n\
+                pseudocode for the root and hottest reachable functions.",
+        flags: &[
+            ("--function", true),
+            ("--address", true),
+            ("--depth", true),
+            ("--direction", true),
+            ("--max-functions", true),
+            ("--max-bytes", true),
+            ("--include-library", false),
+            ("--rank-by", true),
+            ("--json", false),
+            JOBS,
+            PDB,
+            NO_DEBUG,
+            NO_LIBSIG,
+            COMPILER,
+            LIBSIG,
+            NO_CLASS_METADATA,
+            PROJECT,
+            NO_PROJECT,
+            FORCE,
+        ],
+        run: cmd_decompile_tree,
+    },
+    Command {
+        name: "hot-trees",
+        usage: "hot-trees FILE [--depth N] [--limit N] [--role all|entry|hub] [--include-library] [--json] [--jobs N]",
+        about: "Scores every function's depth-bounded call subtree (default depth 3) by reachable\n\
+                activity (hardware APIs, MMIO/large constants, strings, jump tables, fan-out),\n\
+                distinguishing entry/dispatch hubs from core worker hubs.",
+        flags: &[
+            ("--depth", true),
+            ("--limit", true),
+            ("--role", true),
+            ("--include-library", false),
+            ("--json", false),
+            JOBS,
+            PDB,
+            NO_DEBUG,
+            NO_LIBSIG,
+            COMPILER,
+            LIBSIG,
+            NO_CLASS_METADATA,
+            PROJECT,
+            NO_PROJECT,
+            FORCE,
+        ],
+        run: cmd_hot_trees,
+    },
+    Command {
+        name: "call-path",
+        usage: "call-path FILE --from FUNC --to TARGET [--max-depth N] [--max-paths N] [--decompile] [--max-bytes N] [--json] [--jobs N]",
+        about: "Finds BFS shortest call path(s) from --from (function name or address) to --to\n\
+                (function name, address, or imported API name). With --decompile, bundles the C\n\
+                pseudocode of every function along the shortest chain.",
+        flags: &[
+            ("--from", true),
+            ("--to", true),
+            ("--max-depth", true),
+            ("--max-paths", true),
+            ("--decompile", false),
+            ("--max-bytes", true),
+            ("--json", false),
+            JOBS,
+            PDB,
+            NO_DEBUG,
+            NO_LIBSIG,
+            COMPILER,
+            LIBSIG,
+            NO_CLASS_METADATA,
+            PROJECT,
+            NO_PROJECT,
+            FORCE,
+        ],
+        run: cmd_call_path,
+    },
+    Command {
+        name: "diff",
+        usage: "diff BIN_A BIN_B [--function NAME] [--only-changed] [--limit N] [--json] [--jobs N]",
+        about: "Fast two-binary structural and pseudocode diff (symbolled or stripped). Matches\n\
+                functions by exact symbol name, normalized instruction hash, and structural\n\
+                fingerprint; ranks changed functions by semantic delta (constants, MMIO, strings,\n\
+                callees, CFG). --function NAME produces a unified C pseudocode diff for one function.",
+        flags: &[
+            ("--function", true),
+            ("--only-changed", false),
+            ("--limit", true),
+            ("--json", false),
+            JOBS,
+            PDB,
+            NO_DEBUG,
+            NO_LIBSIG,
+            COMPILER,
+            LIBSIG,
+            NO_CLASS_METADATA,
+            PROJECT,
+            NO_PROJECT,
+            FORCE,
+        ],
+        run: diff_container::cmd_diff,
+    },
+    Command {
+        name: "container",
+        usage: "container FILE [--extract DIR] [--json]",
+        about: "Pure-Rust GPU and firmware container inspector: CUDA fatbin/cubin/PTX (standalone\n\
+                or embedded .nv_fatbin/__nv_relfatbin), AMD AMDGPU/HSACO and Clang offload bundles\n\
+                (.hip_fatbin), and PCI Option ROM / NVIDIA VBIOS BIT headers. --extract DIR dumps\n\
+                discovered slices to disk.",
+        flags: &[("--extract", true), ("--json", false)],
+        run: diff_container::cmd_container,
     },
 ];
 
@@ -612,6 +864,7 @@ fn parse_number(text: &str) -> Option<u64> {
 }
 
 mod agents;
+mod diff_container;
 mod libsig;
 mod mcp;
 mod project;
@@ -840,7 +1093,7 @@ fn cmd_info(args: &Args) -> Result<ExitCode, Failure> {
         fd_pipeline::load_image(&args.file).map_err(|e| usage_error(format!("{}: {e}", args.file)))?;
     let mut text = String::new();
     fd_pipeline::image_info(&image, &mut text);
-    if image.arch() == fd_pipeline::Arch::X86_64 {
+    if matches!(image.arch(), fd_pipeline::Arch::X86_64 | fd_pipeline::Arch::Aarch64) {
         let dir = Path::new(&args.file).parent();
         let session = Session::open_image(image, &args.options()?, Default::default(), dir)
             .map_err(|e| usage_error(format!("{}: {e}", args.file)))?;
@@ -1544,5 +1797,529 @@ fn cmd_vtables(args: &Args) -> Result<ExitCode, Failure> {
     let index = data_index(&session)?;
     let view = session.view();
     print_with(|buffer| fd_pipeline::write_vtables(buffer, &session, &view, index))?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_search_const(args: &Args) -> Result<ExitCode, Failure> {
+    let value = args
+        .value("--value")
+        .map(|s| parse_number(s).ok_or_else(|| usage_error(format!("--value: not a number: {s}"))))
+        .transpose()?;
+    let min_p = args
+        .value("--min")
+        .map(|s| parse_number(s).ok_or_else(|| usage_error(format!("--min: not a number: {s}"))))
+        .transpose()?;
+    let max_p = args
+        .value("--max")
+        .map(|s| parse_number(s).ok_or_else(|| usage_error(format!("--max: not a number: {s}"))))
+        .transpose()?;
+    let (min, max) = match (value, min_p, max_p) {
+        (Some(v), None, None) => (v, v),
+        (None, Some(lo), Some(hi)) => {
+            if lo > hi {
+                return Err(usage_error(format!("--min ({lo:#x}) must be <= --max ({hi:#x})")));
+            }
+            (lo, hi)
+        }
+        (Some(_), _, _) => return Err(usage_error("search-const: give either --value or --min/--max")),
+        _ => return Err(usage_error("search-const: give --value N or both --min N and --max N")),
+    };
+    let kind = match args.value("--kind") {
+        None => None,
+        Some(k) => Some(
+            fd_pipeline::hw::ConstKind::parse(k)
+                .ok_or_else(|| usage_error(format!("--kind: expected imm, disp or mem_disp, found `{k}`")))?,
+        ),
+    };
+    let limit = (args.number("--limit", 100)? as usize).clamp(1, 5000);
+    let session = open_session(args)?;
+    let func = if args.value("--function").is_some() { Some(select(&session, args)?) } else { None };
+    let name_lower = name_filter(args);
+    let res = fd_pipeline::hw::search_const(
+        &session,
+        &fd_pipeline::hw::ConstQuery {
+            min,
+            max,
+            func,
+            name_lower: name_lower.as_deref(),
+            kind,
+            cursor: 0,
+            limit,
+        },
+    );
+    if args.has("--json") {
+        let mut j = JsonWriter::new();
+        j.begin_object();
+        j.array_field("matches");
+        for hit in &res.hits {
+            j.begin_object();
+            j.str_field("function", &hit.func_addr.to_string());
+            j.str_field("name", &hit.name);
+            j.str_field("insn_addr", &hit.insn_addr.to_string());
+            j.str_field("value", &format!("{:#x}", hit.value));
+            j.str_field("kind", hit.kind.name());
+            j.str_field("disasm", &hit.disasm);
+            j.end_object();
+        }
+        j.end_array();
+        j.u64_field("total", res.total as u64);
+        match &res.next {
+            Some(n) => j.str_field("next", n),
+            None => j.null_field("next"),
+        }
+        j.end_object();
+        out(&j.finish())?;
+    } else {
+        let mut text = String::from("function\tname\tinsn_addr\tvalue\tkind\tdisasm\n");
+        for hit in &res.hits {
+            text.push_str(&format!(
+                "{}\t{}\t{}\t{:#x}\t{}\t{}\n",
+                hit.func_addr,
+                hit.name,
+                hit.insn_addr,
+                hit.value,
+                hit.kind.name(),
+                hit.disasm
+            ));
+        }
+        out(&text)?;
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_search_bytes(args: &Args) -> Result<ExitCode, Failure> {
+    let pat_str =
+        args.value("--pattern").ok_or_else(|| usage_error("search-bytes: --pattern HEX is required"))?;
+    let pattern =
+        fd_pipeline::hw::BytePattern::parse(pat_str).map_err(|e| usage_error(format!("--pattern: {e}")))?;
+    let limit = (args.number("--limit", 100)? as usize).clamp(1, 5000);
+    let session = open_session(args)?;
+    let res = fd_pipeline::hw::search_bytes(
+        &session,
+        &pattern,
+        args.value("--section"),
+        args.has("--exec-only"),
+        0,
+        limit,
+    );
+    if args.has("--json") {
+        let mut j = JsonWriter::new();
+        j.begin_object();
+        j.array_field("matches");
+        for hit in &res.hits {
+            j.begin_object();
+            j.str_field("address", &hit.address.to_string());
+            match &hit.section {
+                Some(s) => j.str_field("section", s),
+                None => j.null_field("section"),
+            }
+            match &hit.function {
+                Some((va, name)) => {
+                    j.object_field("function");
+                    j.str_field("address", &va.to_string());
+                    j.str_field("name", name);
+                    j.end_object();
+                }
+                None => j.null_field("function"),
+            }
+            j.str_field("matched_hex", &hit.matched_hex);
+            j.end_object();
+        }
+        j.end_array();
+        j.bool_field("truncated", res.truncated);
+        j.u64_field("total", res.total as u64);
+        match &res.next {
+            Some(n) => j.str_field("next", n),
+            None => j.null_field("next"),
+        }
+        j.end_object();
+        out(&j.finish())?;
+    } else {
+        let mut text = String::from("address\tsection\tfunction\tmatched_hex\n");
+        for hit in &res.hits {
+            let sec = hit.section.as_deref().unwrap_or("-");
+            let func = match &hit.function {
+                Some((va, name)) => format!("{va} {name}"),
+                None => "-".to_string(),
+            };
+            text.push_str(&format!("{}\t{}\t{}\t{}\n", hit.address, sec, func, hit.matched_hex));
+        }
+        out(&text)?;
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_read_mem(args: &Args) -> Result<ExitCode, Failure> {
+    let addr_str =
+        args.value("--address").ok_or_else(|| usage_error("read-mem: --address VA is required"))?;
+    let va = parse_number(addr_str)
+        .ok_or_else(|| usage_error(format!("--address: not an address: {addr_str}")))?;
+    let length = args.number("--length", fd_pipeline::hw::READ_MEM_DEFAULT as u64)? as usize;
+    if length == 0 {
+        return Err(usage_error("--length: must be at least 1"));
+    }
+    let format = match args.value("--format") {
+        None => fd_pipeline::hw::MemFormat::Hex,
+        Some(f) => fd_pipeline::hw::MemFormat::parse(f).ok_or_else(|| {
+            usage_error(format!(
+                "--format: expected hex, u8, u16, u32, u64, ptrs, ascii or utf16, found `{f}`"
+            ))
+        })?,
+    };
+    let session = open_session(args)?;
+    let res = fd_pipeline::hw::read_mem(&session, va, length, format).map_err(usage_error)?;
+    if args.has("--json") {
+        let mut j = JsonWriter::new();
+        j.begin_object();
+        fd_pipeline::hw::write_read_mem_json(&mut j, &res);
+        j.end_object();
+        out(&j.finish())?;
+    } else {
+        let mut text = format!(
+            "{} ({}, {}, {} bytes):\n",
+            res.address,
+            res.section.as_deref().unwrap_or("-"),
+            res.perms,
+            res.bytes.len()
+        );
+        match res.format {
+            fd_pipeline::hw::MemFormat::Hex => {
+                for (i, chunk) in res.bytes.chunks(16).enumerate() {
+                    let row_va = res.address.0 + (i as u64) * 16;
+                    let hex = fd_pipeline::hw::format_hex_bytes(chunk);
+                    let asc = fd_pipeline::hw::ascii_preview(chunk);
+                    text.push_str(&format!("  {row_va:#016x}  {hex:<47}  |{asc}|\n"));
+                }
+            }
+            fd_pipeline::hw::MemFormat::Ptrs => {
+                for p in &res.ptrs {
+                    let tgt = p.target.map_or_else(|| "-".to_string(), |t| t.to_string());
+                    let detail = match (&p.name, &p.string) {
+                        (Some(n), Some(s)) => format!("{n} {s:?}"),
+                        (Some(n), None) => n.clone(),
+                        (None, Some(s)) => format!("{s:?}"),
+                        (None, None) => p.section.clone().unwrap_or_default(),
+                    };
+                    text.push_str(&format!("  {} -> {:<18} [{}] {}\n", p.slot, tgt, p.kind, detail));
+                }
+            }
+            fd_pipeline::hw::MemFormat::U8 => {
+                let vals: Vec<String> = res.bytes.iter().map(|b| format!("{b:#04x}")).collect();
+                text.push_str(&format!("  {}\n", vals.join(" ")));
+            }
+            fd_pipeline::hw::MemFormat::U16 => {
+                let vals: Vec<String> = res
+                    .bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&c| format!("{:#06x}", u16::from_le_bytes(c)))
+                    .collect();
+                text.push_str(&format!("  {}\n", vals.join(" ")));
+            }
+            fd_pipeline::hw::MemFormat::U32 => {
+                let vals: Vec<String> = res
+                    .bytes
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&c| format!("{:#010x}", u32::from_le_bytes(c)))
+                    .collect();
+                text.push_str(&format!("  {}\n", vals.join(" ")));
+            }
+            fd_pipeline::hw::MemFormat::U64 => {
+                let vals: Vec<String> = res
+                    .bytes
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .map(|&c| format!("{:#018x}", u64::from_le_bytes(c)))
+                    .collect();
+                text.push_str(&format!("  {}\n", vals.join("\n  ")));
+            }
+            fd_pipeline::hw::MemFormat::Ascii | fd_pipeline::hw::MemFormat::Utf16 => {
+                text.push_str(&format!("  {:?}\n", res.text.as_deref().unwrap_or("")));
+            }
+        }
+        out(&text)?;
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_hw_scan(args: &Args) -> Result<ExitCode, Failure> {
+    let limit = (args.number("--limit", fd_pipeline::hw::HW_SCAN_DEFAULT_LIMIT as u64)? as usize)
+        .clamp(1, fd_pipeline::hw::HW_SCAN_MAX_LIMIT);
+    let session = open_session(args)?;
+    let report = fd_pipeline::hw::hw_scan(&session, limit);
+    if args.has("--json") {
+        let mut j = JsonWriter::new();
+        j.begin_object();
+        fd_pipeline::hw::write_hw_scan_json(&mut j, &report);
+        j.end_object();
+        out(&j.finish())?;
+    } else {
+        let mut text = format!(
+            "hw-scan summary: {} api touchpoints, {} mmio functions, {} ioctl candidates, {} data tables\n",
+            report.total_api_touchpoints,
+            report.total_mmio_clusters,
+            report.total_ioctl_candidates,
+            report.total_data_tables
+        );
+        if !report.api_touchpoints.is_empty() {
+            text.push_str("\napi touchpoints:\n");
+            for a in &report.api_touchpoints {
+                let lib = if a.library.is_empty() { String::new() } else { format!(" ({})", a.library) };
+                let callers: Vec<String> =
+                    a.callers.iter().take(4).map(|(va, n)| format!("{n}@{va}")).collect();
+                text.push_str(&format!(
+                    "  [{:<13}] {:<32}{} calls={:<3} {}\n",
+                    a.category,
+                    a.api,
+                    lib,
+                    a.call_count,
+                    callers.join(", ")
+                ));
+            }
+        }
+        if !report.mmio_clusters.is_empty() {
+            text.push_str("\nmmio register offset clusters:\n");
+            for m in &report.mmio_clusters {
+                let offs: Vec<String> = m.sample_offsets.iter().take(6).map(|o| format!("{o:#x}")).collect();
+                text.push_str(&format!(
+                    "  {} {:<28} [{:#x}..{:#x}] distinct={} r={} w={} [{}]\n",
+                    m.address,
+                    m.name,
+                    m.min_offset,
+                    m.max_offset,
+                    m.distinct_offsets,
+                    m.reads,
+                    m.writes,
+                    offs.join(", ")
+                ));
+            }
+        }
+        if !report.ioctl_candidates.is_empty() {
+            text.push_str("\nioctl / dispatch candidates:\n");
+            for c in &report.ioctl_candidates {
+                let codes: Vec<String> = c
+                    .codes
+                    .iter()
+                    .take(4)
+                    .map(|k| match &k.decoded {
+                        Some(d) => format!("{:#x} ({d})", k.value),
+                        None => format!("{:#x}", k.value),
+                    })
+                    .collect();
+                text.push_str(&format!(
+                    "  {} {:<28} [{}] count={} {}\n",
+                    c.address,
+                    c.name,
+                    c.kind,
+                    c.count,
+                    codes.join(", ")
+                ));
+            }
+        }
+        if !report.data_tables.is_empty() {
+            text.push_str("\ndata tables:\n");
+            for t in &report.data_tables {
+                let sym = t.name.as_deref().unwrap_or("-");
+                text.push_str(&format!(
+                    "  {} {:<8} {:<14} entries={:<3} stride={:<2} {} [{}]\n",
+                    t.address,
+                    t.section,
+                    t.kind,
+                    t.entries,
+                    t.stride,
+                    sym,
+                    t.sample.join(", ")
+                ));
+            }
+        }
+        out(&text)?;
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_decompile_tree(args: &Args) -> Result<ExitCode, Failure> {
+    let depth = (args.number("--depth", fd_pipeline::tree::TREE_DEFAULT_DEPTH as u64)? as usize)
+        .clamp(1, fd_pipeline::tree::TREE_MAX_DEPTH);
+    let direction = match args.value("--direction") {
+        None => fd_pipeline::tree::TreeDirection::Callees,
+        Some(d) => fd_pipeline::tree::TreeDirection::parse(d).ok_or_else(|| {
+            usage_error(format!("--direction: expected callees, callers or both, found `{d}`"))
+        })?,
+    };
+    let max_functions = (args.number("--max-functions", fd_pipeline::tree::TREE_DEFAULT_MAX_FUNCS as u64)?
+        as usize)
+        .clamp(1, fd_pipeline::tree::TREE_MAX_FUNCS);
+    let max_bytes =
+        (args.number("--max-bytes", serve::TEXT_BYTES as u64)? as usize).clamp(256, serve::TEXT_BYTES_MAX);
+    let skip_library = !args.has("--include-library");
+    let rank_by = match args.value("--rank-by") {
+        None => fd_pipeline::tree::RankBy::Activity,
+        Some(r) => fd_pipeline::tree::RankBy::parse(r)
+            .ok_or_else(|| usage_error(format!("--rank-by: expected activity or bfs, found `{r}`")))?,
+    };
+    let session = open_session(args)?;
+    let root = select(&session, args)?;
+    let opts = fd_pipeline::tree::DecompileTreeOptions {
+        root,
+        depth,
+        direction,
+        max_functions,
+        max_bytes,
+        skip_library,
+        rank_by,
+    };
+    let mut worker = session.new_worker();
+    let res = fd_pipeline::tree::decompile_tree(&session, &opts, |fid| {
+        session.decompile_one(fid, &mut worker, &FuncOptions::default()).text.to_string()
+    });
+    if args.has("--json") {
+        let mut j = JsonWriter::new();
+        j.begin_object();
+        fd_pipeline::tree::write_decompile_tree_json(&mut j, &res);
+        j.end_object();
+        out(&j.finish())?;
+    } else {
+        let mut text = format!(
+            "/* call tree from {} ({}) depth={} direction={} reachable={} decompiled={} */\n{}\n{}\n",
+            res.root_name,
+            res.root_addr,
+            res.depth,
+            res.direction.name(),
+            res.reachable_total,
+            res.decompiled.len(),
+            res.tree_ascii,
+            res.text
+        );
+        if res.truncated {
+            text.push_str(&format!(
+                "\n/* truncated to {} of {} bytes (use --max-bytes to raise) */\n",
+                res.text.len(),
+                res.text_bytes
+            ));
+        }
+        out(&text)?;
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_hot_trees(args: &Args) -> Result<ExitCode, Failure> {
+    let depth = (args.number("--depth", fd_pipeline::tree::HOT_DEFAULT_DEPTH as u64)? as usize)
+        .clamp(1, fd_pipeline::tree::TREE_MAX_DEPTH);
+    let limit = (args.number("--limit", fd_pipeline::tree::HOT_DEFAULT_LIMIT as u64)? as usize)
+        .clamp(1, fd_pipeline::tree::HOT_MAX_LIMIT);
+    let role = match args.value("--role") {
+        None => fd_pipeline::tree::HotRoleFilter::All,
+        Some(r) => fd_pipeline::tree::HotRoleFilter::parse(r)
+            .ok_or_else(|| usage_error(format!("--role: expected all, entry or hub, found `{r}`")))?,
+    };
+    let skip_library = !args.has("--include-library");
+    let session = open_session(args)?;
+    let res = fd_pipeline::tree::hot_trees(&session, depth, limit, role, skip_library);
+    if args.has("--json") {
+        let mut j = JsonWriter::new();
+        j.begin_object();
+        fd_pipeline::tree::write_hot_trees_json(&mut j, &res);
+        j.end_object();
+        out(&j.finish())?;
+    } else {
+        let mut text = format!(
+            "hot-trees (depth={}, role={}, {} functions scanned, showing {}):\n",
+            res.depth,
+            res.role.name(),
+            res.total_functions,
+            res.trees.len()
+        );
+        for (i, t) in res.trees.iter().enumerate() {
+            text.push_str(&format!(
+                "\n#{:<2} [{}] {} ({}) score={} callers={} sub_fns={} insns={} apis={} hw={} str={} jt={}\n",
+                i + 1,
+                t.role,
+                t.name,
+                t.address,
+                t.score,
+                t.callers_count,
+                t.subtree_functions,
+                t.subtree_insns,
+                t.hw_api_hits,
+                t.hw_consts,
+                t.strings_count,
+                t.jump_tables
+            ));
+            if !t.top_apis.is_empty() {
+                text.push_str(&format!("    apis: {}\n", t.top_apis.join(", ")));
+            }
+            if !t.top_strings.is_empty() {
+                let strs: Vec<String> = t.top_strings.iter().map(|s| format!("{s:?}")).collect();
+                text.push_str(&format!("    strings: {}\n", strs.join(", ")));
+            }
+            for line in t.preview.lines() {
+                text.push_str(&format!("    {line}\n"));
+            }
+        }
+        out(&text)?;
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_call_path(args: &Args) -> Result<ExitCode, Failure> {
+    let from_str = args.value("--from").ok_or_else(|| usage_error("call-path: --from FUNC is required"))?;
+    let to_str = args.value("--to").ok_or_else(|| usage_error("call-path: --to TARGET is required"))?;
+    let max_depth = (args.number("--max-depth", fd_pipeline::tree::PATH_DEFAULT_DEPTH as u64)? as usize)
+        .clamp(1, fd_pipeline::tree::PATH_MAX_DEPTH);
+    let max_paths = (args.number("--max-paths", fd_pipeline::tree::PATH_DEFAULT_MAX_PATHS as u64)? as usize)
+        .clamp(1, fd_pipeline::tree::PATH_MAX_PATHS);
+    let decompile = args.has("--decompile");
+    let max_bytes =
+        (args.number("--max-bytes", serve::TEXT_BYTES as u64)? as usize).clamp(256, serve::TEXT_BYTES_MAX);
+    let session = open_session(args)?;
+    let from = fd_pipeline::tree::resolve_func_target(&session, from_str)
+        .map_err(|e| usage_error(format!("--from: {e}")))?;
+    let mut worker = session.new_worker();
+    let opts =
+        fd_pipeline::tree::CallPathOptions { from, to: to_str, max_depth, max_paths, decompile, max_bytes };
+    let res = fd_pipeline::tree::call_path(&session, &opts, |fid| {
+        session.decompile_one(fid, &mut worker, &FuncOptions::default()).text.to_string()
+    })
+    .map_err(|e| usage_error(format!("--to: {e}")))?;
+    if args.has("--json") {
+        let mut j = JsonWriter::new();
+        j.begin_object();
+        fd_pipeline::tree::write_call_path_json(&mut j, &res);
+        j.end_object();
+        out(&j.finish())?;
+    } else if !res.found {
+        out(&format!(
+            "no call path from {} ({}) to `{}` within depth {}\n",
+            res.from_name, res.from_addr, res.to_query, max_depth
+        ))?;
+    } else {
+        let mut text = format!(
+            "call paths from {} ({}) to `{}` (shortest {} hops, {} path(s)):\n",
+            res.from_name,
+            res.from_addr,
+            res.to_query,
+            res.shortest_hops.unwrap_or(0),
+            res.paths.len()
+        );
+        for (i, path) in res.paths.iter().enumerate() {
+            let hops: Vec<String> = path
+                .iter()
+                .map(|h| match h.address {
+                    Some(a) => format!("{} ({a})", h.name),
+                    None => format!("[import] {}", h.name),
+                })
+                .collect();
+            text.push_str(&format!("  path {}: {}\n", i + 1, hops.join(" -> ")));
+        }
+        if let Some(code) = &res.text {
+            text.push('\n');
+            text.push_str(code);
+        }
+        out(&text)?;
+    }
     Ok(ExitCode::SUCCESS)
 }

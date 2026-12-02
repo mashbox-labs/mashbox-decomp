@@ -203,9 +203,31 @@ pub struct Session {
     libsig: Option<crate::libsig::Recognition>,
     /// The classes the project's structures are named like (`user_classes`).
     user_classes: OnceLock<Vec<(u32, fd_project::ctype::RecordId)>>,
+    /// Sorted basic-block spans for O(log B) address -> owning function lookup.
+    block_index: OnceLock<crate::hw::BlockIndex>,
+    /// Whole-program index of instruction immediates and displacements, sorted by value.
+    const_index: OnceLock<crate::hw::ConstIndex>,
+    /// Per-function activity & hardware signal metrics for deep call-tree exploration.
+    activity_index: OnceLock<crate::tree::ActivityIndex>,
     /// The schedules and outcomes the crate's tests force (`tests.rs`).
     #[cfg(test)]
     pub(crate) test: crate::tests::Hooks,
+}
+
+/// The ISA descriptor for an image architecture.
+pub(crate) fn isa_for(arch: fd_image::Arch) -> &'static fd_ir::IsaDesc {
+    match arch {
+        fd_image::Arch::X86_64 => &fd_x86::ISA,
+        fd_image::Arch::Aarch64 => &fd_arm64::ISA,
+    }
+}
+
+/// The default call write/clobber sets for an image architecture and ABI.
+pub(crate) fn call_sets_for(arch: fd_image::Arch, abi: &AbiDesc) -> (fd_ir::RegSet, fd_ir::RegSet) {
+    match arch {
+        fd_image::Arch::X86_64 => fd_x86::call_sets(abi),
+        fd_image::Arch::Aarch64 => fd_arm64::call_sets(abi),
+    }
 }
 
 /// Loads only the image (any supported format and architecture, no discovery).
@@ -253,17 +275,27 @@ impl Session {
             Some(compiler) => fd_image::Toolchain { compiler, evidence: "stated on the command line" },
             None => image.toolchain(),
         };
-        let (abi, library): (&'static AbiDesc, _) = match image.abi() {
-            Abi::Win64 => (&fd_x86::WIN64, Some(Library::for_abi(fd_libdata::Abi::Win64))),
-            Abi::SysV => (&fd_x86::SYSV, Some(Library::for_abi(fd_libdata::Abi::SysV))),
-            // Discovery refuses the architecture below; no x86 ABI applies.
-            Abi::Darwin => (&fd_x86::SYSV, None),
+        let (abi, library): (&'static AbiDesc, _) = match (image.arch(), image.abi()) {
+            (fd_image::Arch::X86_64, Abi::Win64) => {
+                (&fd_x86::WIN64, Some(Library::for_abi(fd_libdata::Abi::Win64)))
+            }
+            (fd_image::Arch::X86_64, _) => (&fd_x86::SYSV, Some(Library::for_abi(fd_libdata::Abi::SysV))),
+            (fd_image::Arch::Aarch64, Abi::Darwin) => {
+                (&fd_arm64::DARWIN, Some(Library::for_abi(fd_libdata::Abi::DarwinArm64)))
+            }
+            (fd_image::Arch::Aarch64, _) => {
+                (&fd_arm64::AAPCS64, Some(Library::for_abi(fd_libdata::Abi::SysV)))
+            }
         };
         let clock = Instant::now();
         let cpu_before = if fd_core::prof::enabled() { crate::sys::process_cpu_nanos() } else { None };
-        let noreturn = |name: &str, lib: Option<&str>| match library {
-            Some(library) => library.is_noreturn(name, lib),
-            None => fd_discover::default_noreturn_import(name, lib),
+        let is_driver = image.is_kernel_driver();
+        let noreturn = |name: &str, lib: Option<&str>| {
+            let base = match library {
+                Some(library) => library.is_noreturn(name, lib),
+                None => fd_discover::default_noreturn_import(name, lib),
+            };
+            base || (is_driver && fd_discover::kernel_noreturn_import(name))
         };
         // The debug information's functions start functions (a PDB names the ones discovery
         // cannot find from the code: leaves reached only by a tail jump, starts behind a
@@ -280,7 +312,7 @@ impl Session {
         let analysis = AnalysisFacts::new(&image, &program);
         let image_imports = image.imports().len();
         let mut debug_messages = debug.messages;
-        let libsig = if debug.info.is_some() {
+        let libsig = if debug.info.is_some() || image.arch() != fd_image::Arch::X86_64 {
             None
         } else {
             crate::libsig::recognize(
@@ -346,6 +378,9 @@ impl Session {
             funclets: OnceLock::new(),
             project,
             user_classes: OnceLock::new(),
+            block_index: OnceLock::new(),
+            const_index: OnceLock::new(),
+            activity_index: OnceLock::new(),
             libsig,
             #[cfg(test)]
             test: Default::default(),
@@ -588,9 +623,19 @@ impl Session {
         &self.program
     }
 
-    /// The calling convention of the image (System V for ELF, Windows x64 for PE).
+    /// The calling convention of the image (System V for ELF, Windows x64 for PE, Darwin ARM64 for Mach-O).
     pub fn abi(&self) -> &'static AbiDesc {
         self.abi
+    }
+
+    /// The instruction-set descriptor of the image.
+    pub fn isa(&self) -> &'static fd_ir::IsaDesc {
+        isa_for(self.image.arch())
+    }
+
+    /// The write and clobber sets of a call to an unknown callee on this session's architecture.
+    pub(crate) fn call_sets(&self) -> (fd_ir::RegSet, fd_ir::RegSet) {
+        call_sets_for(self.image.arch(), self.abi)
     }
 
     /// The compiler family the image was built with and what says so (the image's marks, or
@@ -674,6 +719,10 @@ impl Session {
     /// vtables and RTTI and the code of the functions around them, on the session's pool.
     pub fn class_index(&self) -> &ClassIndex {
         self.class_index.get_or_init(|| {
+            if self.image.arch() != fd_image::Arch::X86_64 {
+                let _ = self.classes_time.set(Duration::ZERO);
+                return ClassIndex::default();
+            }
             let view = self.view();
             let statics = self.statics(&view);
             let clock = Instant::now();
@@ -695,6 +744,10 @@ impl Session {
     /// machine code (no function is decompiled), on the session's pool.
     pub fn string_names(&self) -> &fd_names::strnames::StringNames {
         self.string_names.get_or_init(|| {
+            if self.image.arch() != fd_image::Arch::X86_64 {
+                let _ = self.strnames_time.set(Duration::ZERO);
+                return fd_names::strnames::StringNames::default();
+            }
             let view = self.view();
             let statics = self.statics(&view);
             let clock = Instant::now();
@@ -840,7 +893,9 @@ impl Session {
                     statics.vtables =
                         fd_data::Vtables::find_with(view, fd_data::FindOptions { metadata: false });
                 }
-                fd_classes::add_code_evidence(view, &self.program, &self.image, &mut statics.vtables);
+                if self.image.arch() == fd_image::Arch::X86_64 {
+                    fd_classes::add_code_evidence(view, &self.program, &self.image, &mut statics.vtables);
+                }
                 statics
             });
             let _ = self.statics_time.set(clock.elapsed());
@@ -1021,5 +1076,26 @@ impl Session {
     /// Appends the disassembly of function `id` to `out`, block by block with the edges.
     pub fn disassemble(&self, id: FuncId, out: &mut String) -> Result<(), String> {
         crate::text::disassemble(self, id, out)
+    }
+
+    /// Sorted basic-block index for `O(log B)` address -> owning function lookup.
+    pub fn block_index(&self) -> &crate::hw::BlockIndex {
+        self.block_index.get_or_init(|| crate::hw::BlockIndex::build(&self.program))
+    }
+
+    /// The function whose basic block contains `va`, if any.
+    pub fn owner_of(&self, va: u64) -> Option<FuncId> {
+        self.block_index().owner(va)
+    }
+
+    /// Whole-program constant index (immediates, displacements, folded read-only scalars),
+    /// built once in parallel on first query.
+    pub fn const_index(&self) -> &crate::hw::ConstIndex {
+        self.const_index.get_or_init(|| crate::hw::ConstIndex::build(&self.image, &self.program, &self.pool))
+    }
+
+    /// Per-function activity & hardware signal metrics, built once in parallel on first query.
+    pub fn activity_index(&self) -> &crate::tree::ActivityIndex {
+        self.activity_index.get_or_init(|| crate::tree::ActivityIndex::build(self))
     }
 }

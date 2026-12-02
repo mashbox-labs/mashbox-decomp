@@ -254,7 +254,7 @@ pub(crate) fn recursive_calls(
     let program = session.program();
     let abi = session.abi();
     let mut allowed = fd_ir::RegSet::from_regs(abi.int_args).union(fd_ir::RegSet::from_regs(abi.vec_args));
-    if !abi.args_share_positions {
+    if !abi.args_share_positions && session.image().arch() == fd_image::Arch::X86_64 {
         allowed.insert(fd_x86::regs::RAX);
     }
     let mut out = RecursionStats::default();

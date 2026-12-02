@@ -9,6 +9,7 @@ publish = false
 workspace = true
 
 [dependencies]
+fd-arm64.workspace = true
 fd-core.workspace = true
 fd-image.workspace = true
 iced-x86 = { workspace = true, features = ["decoder", "instr_info"] }

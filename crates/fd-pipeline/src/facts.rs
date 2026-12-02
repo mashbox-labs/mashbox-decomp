@@ -293,7 +293,7 @@ impl FactBuffers {
             (ResultKind::Value, Some(reg)) => {
                 self.result.push(reg);
                 let reg_bits = func.isa().reg(reg).map_or(64, |d| u32::from(d.bits));
-                let ty = if reg_is_vector(reg) {
+                let ty = if reg_is_vector(func.isa(), reg) {
                     let class = if shape.bits == 32 || shape.bits == 64 {
                         ValueClass::Float
                     } else {
@@ -314,7 +314,11 @@ impl FactBuffers {
                     value_hint(&types.result, reg_bits)
                 };
                 // A float in a vector register: its own width.
-                let bits = if reg_is_vector(reg) && matches!(shape.bits, 32 | 64) { shape.bits } else { 0 };
+                let bits = if reg_is_vector(func.isa(), reg) && matches!(shape.bits, 32 | 64) {
+                    shape.bits
+                } else {
+                    0
+                };
                 Some((shape.evidence == Evidence::Likely, ty, bits))
             }
             (ResultKind::Void, _) => Some((shape.evidence == Evidence::Likely, None, 0)),
@@ -656,7 +660,7 @@ impl FactBuffers {
                 });
                 if !listed && q.used && q.evidence == Evidence::Proven {
                     let at = match q.loc {
-                        Loc::Reg(r) => fd_x86::ISA.reg_name(r).to_string(),
+                        Loc::Reg(r) => func.isa().reg_name(r).to_string(),
                         Loc::Stack(o) => format!("the stack at entry+{o:#x}"),
                     };
                     self.user.notes.push(format!(
@@ -675,7 +679,9 @@ impl FactBuffers {
                     let view = types.result.pointee;
                     let hint = self.user_hint(store, ty, view, reg_bits);
                     let bits = match store.scalar(ty) {
-                        Some(fd_project::ctype::Scalar::Float { bits }) if reg_is_vector(reg) => bits,
+                        Some(fd_project::ctype::Scalar::Float { bits }) if reg_is_vector(func.isa(), reg) => {
+                            bits
+                        }
                         _ => 0,
                     };
                     Some((false, hint, bits))
@@ -1048,6 +1054,6 @@ pub(crate) fn struct_name(out: &mut String, tag: Tag, library: Option<&str>) {
     }
 }
 
-fn reg_is_vector(reg: RegId) -> bool {
-    fd_x86::ISA.reg(reg).is_some_and(|d| d.bits > 64)
+fn reg_is_vector(isa: &fd_ir::IsaDesc, reg: RegId) -> bool {
+    isa.reg(reg).is_some_and(|d| d.class == fd_ir::RegClass::Vector)
 }

@@ -403,3 +403,60 @@ pub fn annotate_types(
     std::fs::write(&path, new).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
     Ok(TypesAdded { dry_run: false, line: Some(first_new_line), added })
 }
+
+/// What `annotate defs` / `import_defs` did.
+#[derive(Clone, Debug)]
+pub struct DefsImported {
+    pub dry_run: bool,
+    pub stats: fd_project::ExtractStats,
+    pub written: usize,
+    pub added: usize,
+    pub updated: usize,
+    pub unchanged: usize,
+    pub total_defs: usize,
+    pub sample: Vec<(String, u64)>,
+}
+
+/// Persists extracted C `#define` constants into `<dir>/defs.jsonl` (deduplicating against
+/// already-identical entries in `project.defs`).
+pub fn annotate_defs(
+    dir: &Path,
+    project: &Project,
+    extracted: fd_project::ExtractedDefs,
+    dry: bool,
+) -> Result<DefsImported, String> {
+    let mut to_write = Vec::new();
+    let mut added = 0usize;
+    let mut updated = 0usize;
+    let mut unchanged = 0usize;
+    for entry in extracted.entries {
+        match project.defs.get(&entry.name) {
+            Some(existing) if *existing == entry => unchanged += 1,
+            Some(_) => {
+                updated += 1;
+                to_write.push(entry);
+            }
+            None => {
+                added += 1;
+                to_write.push(entry);
+            }
+        }
+    }
+    let sample: Vec<(String, u64)> = to_write.iter().take(12).map(|e| (e.name.clone(), e.value)).collect();
+    let written = if dry { 0 } else { to_write.len() };
+    if !dry && !to_write.is_empty() {
+        fd_project::DefTable::append(dir, &to_write)
+            .map_err(|e| format!("cannot append to {}: {e}", fd_project::DEFS_FILE))?;
+    }
+    let total_defs = project.defs.len() + if dry { 0 } else { added };
+    Ok(DefsImported {
+        dry_run: dry,
+        stats: extracted.stats,
+        written,
+        added,
+        updated,
+        unchanged,
+        total_defs,
+        sample,
+    })
+}

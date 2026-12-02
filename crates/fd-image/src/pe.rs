@@ -17,6 +17,7 @@ use crate::types::*;
 const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664;
 const PE32_MAGIC: u16 = 0x10b;
 const PE32_PLUS_MAGIC: u16 = 0x20b;
+const IMAGE_SUBSYSTEM_NATIVE: u16 = 1;
 
 const SECTION_SIZE: usize = 40;
 const SCN_CNT_CODE: u32 = 0x20;
@@ -113,10 +114,12 @@ pub(crate) fn load(data: &[u8]) -> Result<Builder<'_>, LoadError> {
     // The fixed part of the PE32+ optional header ends where the data directories begin.
     let opt = read::slice(data, opt_off, 112).ok_or(malformed("optional header truncated", opt_off))?;
     let (entry_rva, base) = (le32(opt, 16), le64(opt, 24));
-    let (section_align, headers_size, dir_count) = (le32(opt, 32), le32(opt, 60), le32(opt, 108));
+    let (section_align, headers_size, subsystem, dir_count) =
+        (le32(opt, 32), le32(opt, 60), le16(opt, 68), le32(opt, 108));
 
     let mut b = Builder::new(data, Format::Pe, Arch::X86_64, Abi::Win64);
     b.t.image_base = base;
+    b.t.pe_subsystem = Some(subsystem);
     let thunk_budget = Cell::new(data.len() as u64 / 8 + 16);
     let mut pe = Pe { base, dirs: [Dir::default(); DIR_COUNT], thunk_budget, sections: Vec::new() };
     let (dir_entries, _) = read::records(data, opt_off + 112, (dir_count as u64).min(DIR_COUNT as u64), 8);
@@ -165,6 +168,20 @@ pub(crate) fn load(data: &[u8]) -> Result<Builder<'_>, LoadError> {
     let (symbols_off, symbol_count) = (le32(coff, 8), le32(coff, 12));
     if symbols_off != 0 && symbol_count != 0 {
         load_coff_symbols(&mut b, &pe, symbols_off as u64, symbol_count as u64);
+    }
+    if subsystem == IMAGE_SUBSYSTEM_NATIVE && entry_rva != 0 {
+        let entry = pe.va(entry_rva);
+        if b.t.map.find(entry).is_some() && !b.t.symbols.iter().any(|s| s.va == entry) {
+            let name = b.arena_name("DriverEntry");
+            b.t.symbols.push(SymbolRow {
+                va: entry,
+                size: 0,
+                name,
+                kind: SymbolKind::Function,
+                binding: Binding::Global,
+                source: SymbolSource::Synthetic,
+            });
+        }
     }
     Ok(b)
 }

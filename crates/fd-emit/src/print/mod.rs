@@ -728,6 +728,21 @@ impl Printer<'_> {
         self.out.push('\n');
     }
 
+    /// Appends ` /* NAME */` after a non-trivial integer constant when the resolver names it.
+    pub(crate) fn append_const_comment(&mut self, value: u64) {
+        if self.input.options.raw {
+            return;
+        }
+        if let Some(name) = self.input.names.constant_comment(value)
+            && !name.is_empty()
+            && !name.contains("*/")
+        {
+            self.out.push_str(" /* ");
+            self.out.push_str(name);
+            self.out.push_str(" */");
+        }
+    }
+
     /// The representation an assignment to `var` needs of its right-hand side.
     pub(crate) fn assign_want(&self, var: VarId) -> Want {
         let var = &self.ast.vars[var];
@@ -1039,9 +1054,14 @@ impl Printer<'_> {
                             // The case's constant by name.
                         } else if signed && bits <= 64 {
                             let shift = 64 - bits.max(1);
-                            text::signed(self.out, ((case_value << shift) as i64) >> shift);
+                            let v = ((case_value << shift) as i64) >> shift;
+                            text::signed(self.out, v);
+                            if v >= 0 {
+                                self.append_const_comment(case_value);
+                            }
                         } else {
                             text::unsigned(self.out, case_value, false);
+                            self.append_const_comment(case_value);
                         }
                         self.out.push(':');
                     }

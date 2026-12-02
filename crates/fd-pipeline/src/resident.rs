@@ -447,6 +447,11 @@ impl Resident {
                     .map(|f| FuncId::from_u32(f as u32)),
             );
         }
+        if diff.defs {
+            update.recomputed.push("defs");
+            let n = self.session.program().num_functions();
+            dirty.extend((0..n).map(|f| FuncId::from_u32(f as u32)));
+        }
         update.affected = self.mark_dirty(dirty);
         update.time = clock.elapsed();
         update

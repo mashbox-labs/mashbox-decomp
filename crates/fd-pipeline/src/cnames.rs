@@ -200,6 +200,7 @@ pub(crate) fn is_reserved(name: &str) -> bool {
     let exact = EXACT.get_or_init(|| {
         let mut all: Vec<&'static str> = WORDS.to_vec();
         all.extend(fd_x86::ISA.regs.iter().map(|reg| reg.name));
+        all.extend(fd_arm64::ISA.regs.iter().map(|reg| reg.name));
         all.sort_unstable();
         all
     });
@@ -240,6 +241,17 @@ impl Mnemonics {
                     continue;
                 }
                 let va = func.inst_va(inst);
+                if image.arch() == fd_image::Arch::Aarch64 {
+                    let bytes = match image.bytes_at(va.0, 4) {
+                        Bytes::Mapped(bytes) => bytes,
+                        _ => continue,
+                    };
+                    let raw = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                    let start = self.text.len() as u32;
+                    self.text.push_str(fd_arm64::mnemonic_name(raw));
+                    self.sites.push((va, start, self.text.len() as u32));
+                    continue;
+                }
                 let bytes = match image.bytes_at(va.0, 15) {
                     Bytes::Mapped(bytes) => bytes,
                     _ => match image.bytes_from(va.0) {
@@ -338,6 +350,8 @@ pub(crate) struct EmitNames<'a> {
     pub uses: &'a [fd_data::Use],
     /// The class layouts' vtable types (CLASSES.md part 2).
     pub class_types: &'a crate::classtypes::ClassTypes,
+    /// Project register/constant `#define` map (`defs.jsonl`) for inline constant comments.
+    pub defs: Option<&'a fd_project::DefTable>,
 }
 
 impl fd_emit::Names for EmitNames<'_> {
@@ -479,6 +493,10 @@ impl fd_emit::Names for EmitNames<'_> {
     fn vtable_type(&self, table: u32) -> Option<&str> {
         let name = self.class_types.vtbl(fd_classes::ClassId(table));
         (!name.is_empty()).then_some(name)
+    }
+
+    fn constant_comment(&self, value: u64) -> Option<&str> {
+        self.defs?.comment_for(value)
     }
 }
 

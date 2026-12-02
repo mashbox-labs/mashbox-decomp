@@ -679,21 +679,26 @@ impl RunStats {
         }
     }
 
-    /// Merges per-worker unlifted counts (`(mnemonic, count)` lists, any order).
-    pub fn set_unlifted(&mut self, counts: &[(Mnemonic, u32)]) {
-        let mut merged: Vec<(Mnemonic, u64)> = Vec::new();
-        let mut sorted: Vec<(Mnemonic, u32)> = counts.to_vec();
-        sorted.sort_unstable_by_key(|&(m, _)| m as u32);
+    /// Merges per-worker unlifted counts (`(mnemonic_name, count)` lists, any order).
+    pub fn set_unlifted_named(&mut self, counts: &[(String, u32)]) {
+        let mut sorted: Vec<(String, u32)> = counts.to_vec();
+        sorted.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        let mut merged: Vec<(String, u64)> = Vec::new();
         for (mnemonic, count) in sorted {
             match merged.last_mut() {
                 Some((last, total)) if *last == mnemonic => *total += u64::from(count),
                 _ => merged.push((mnemonic, u64::from(count))),
             }
         }
-        let mut named: Vec<(String, u64)> =
-            merged.into_iter().map(|(m, n)| (format!("{m:?}").to_lowercase(), n)).collect();
-        named.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        self.unlifted = named;
+        merged.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        self.unlifted = merged;
+    }
+
+    /// Merges per-worker x86 unlifted counts (`(mnemonic, count)` lists, any order).
+    pub fn set_unlifted(&mut self, counts: &[(Mnemonic, u32)]) {
+        let named: Vec<(String, u32)> =
+            counts.iter().map(|&(m, n)| (format!("{m:?}").to_lowercase(), n)).collect();
+        self.set_unlifted_named(&named);
     }
 
     pub fn internal_errors(&self) -> u64 {

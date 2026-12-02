@@ -202,6 +202,89 @@ pub(crate) const OPS: &[Op] = &[
         params: &[req("refs", Kind::Array, "the things, as objects with one key each"), LIMIT_P, CURSOR],
     },
     Op {
+        name: "search_const",
+        about: "Search all decoded instructions (and folded read-only scalars) for integer immediates or displacements: an exact `value` (hex or integer, e.g. \"0x10200c\", \"0xc020462a\") or an inclusive `min`..`max` range (e.g. an MMIO BAR window \"0x100000\"..\"0x10ffff\"). Rows: function, name, insn_addr, value, kind (imm|disp|mem_disp), disasm. Paged.",
+        params: &[
+            p("value", Kind::Address, "exact constant value to match (hex string or integer)"),
+            p("min", Kind::Address, "inclusive range lower bound (use with `max`)"),
+            p("max", Kind::Address, "inclusive range upper bound (use with `min`)"),
+            FUNCTION,
+            p("name", Kind::Str, "keep hits in functions whose name contains this (ignoring case)"),
+            p("kind", Kind::Str, "filter by operand kind: imm, disp or mem_disp"),
+            LIMIT_P,
+            CURSOR,
+        ],
+    },
+    Op {
+        name: "search_bytes",
+        about: "Scan mapped sections for a masked byte pattern (IDA/Ghidra style, e.g. \"48 8B 05 ?? ?? ?? ?? 81\" or \"48 8b 05 ? ? ? ?\"). Returns address, section, owning function (or null) and matched_hex. Paged.",
+        params: &[
+            req("pattern", Kind::Str, "hex byte pattern with wildcards (`?`, `??`, or nibble `4?`)"),
+            p("section", Kind::Str, "restrict scan to the named section (e.g. \".text\", \".rdata\")"),
+            p("exec_only", Kind::Bool, "scan executable sections only (default false)"),
+            LIMIT_P,
+            CURSOR,
+        ],
+    },
+    Op {
+        name: "read_mem",
+        about: "Read raw bytes from the binary image at a virtual address and format as hex, u8, u16, u32, u64, ptrs (aligned 64-bit pointers resolved against functions, imports, symbols and strings), ascii or utf16, with section, perms and an ASCII preview.",
+        params: &[
+            req("address", Kind::Address, "virtual address to read from (e.g. \"0x1c0028000\")"),
+            p("length", Kind::Int, "bytes to read (default 64, at most 4096)"),
+            p("format", Kind::Str, "output view: hex (default), u8, u16, u32, u64, ptrs, ascii or utf16"),
+        ],
+    },
+    Op {
+        name: "hw_scan",
+        about: "One-shot hardware, GPU, FPGA and kernel driver surface map: groups calls/xrefs to MMIO/PCI/DMA/IRQ/IOCTL/firmware/GPU APIs, detects base+large-displacement MMIO register offset clusters per function, identifies Linux _IO* / Windows CTL_CODE / switch dispatch IOCTL candidates, and locates candidate function-pointer dispatch and PCI-ID data tables.",
+        params: &[p("limit", Kind::Int, "items per category (default 25, at most 200)")],
+    },
+    Op {
+        name: "decompile_tree",
+        about: "Walks the call tree several layers deep from a target function, scores reachable branches by activity/signal density (subtree reachability, MMIO/large constants, hardware APIs, strings, indirect calls, instructions), and returns an indented ASCII heatmap, structured nodes, and bundled multi-layer C pseudocode for the root and top-ranked functions.",
+        params: &[
+            FUNCTION,
+            ADDRESS,
+            p("depth", Kind::Int, "call-tree depth (default 2, at most 5)"),
+            p("direction", Kind::Str, "callees (default), callers or both"),
+            p("max_functions", Kind::Int, "functions to decompile into `text` (default 12, at most 40)"),
+            MAX_BYTES,
+            p(
+                "skip_library",
+                Kind::Bool,
+                "skip external imports, library functions and tiny <16B thunks (default true)",
+            ),
+            p("rank_by", Kind::Str, "branch ranking: activity (default) or bfs"),
+        ],
+    },
+    Op {
+        name: "hot_trees",
+        about: "Scores every function's depth-bounded call subtree across the whole binary by reachable activity (unique functions, hardware APIs, MMIO/large constants, strings, jump tables), distinguishing entry/dispatch hubs from core worker hubs, with top APIs, strings and a mini tree preview.",
+        params: &[
+            p("depth", Kind::Int, "subtree depth to score (default 3, at most 5)"),
+            p("limit", Kind::Int, "top trees to return (default 15, at most 100)"),
+            p("role", Kind::Str, "filter hub role: all (default), entry (low callers) or hub (high callers)"),
+            p(
+                "skip_library",
+                Kind::Bool,
+                "skip external imports, library functions and tiny <16B thunks (default true)",
+            ),
+        ],
+    },
+    Op {
+        name: "call_path",
+        about: "BFS shortest call path(s) from `from` (function/address) to `to` (function, address or imported API name such as \"MmMapIoSpace\" or \"ioctl\"). With `decompile: true`, decompiles every function along the shortest chain in one shot.",
+        params: &[
+            req("from", Kind::Str, "starting function name or hex address"),
+            req("to", Kind::Str, "target function name, hex address, or imported API name"),
+            p("max_depth", Kind::Int, "maximum call depth (default 8, at most 16)"),
+            p("max_paths", Kind::Int, "shortest paths to return (default 3, at most 10)"),
+            p("decompile", Kind::Bool, "decompile every function along the shortest path (default false)"),
+            MAX_BYTES,
+        ],
+    },
+    Op {
         name: "annotate",
         about: "Records into the project after validating them exactly as `fast-decomp annotate` does (written to annotations.jsonl), then the session shows them: one `record`, several `records` (annotations.jsonl objects: {\"func\":\"0x..\",\"name\":..}, {\"func\":..,\"sig\":\"int f(struct S *p)\"}, {\"field\":{\"struct\":\"S\",\"offset\":\"0x10\"},\"name\":..,\"type\":..}, {\"line\":..,\"comment\":..}, {\"global\":..,\"name\":..,\"type\":..}, {\"local\":{\"func\":..,\"param\":N},\"name\":..}, \"delete\":true retracts), or `types` (C declarations appended to types.h). Answers each record's result and how many texts may have changed (changes_since lists them).",
         params: &[
@@ -209,6 +292,34 @@ pub(crate) const OPS: &[Op] = &[
             p("records", Kind::Array, "several records, validated together"),
             p("types", Kind::Str, "C declarations for types.h"),
             p("dry_run", Kind::Bool, "validate without writing"),
+        ],
+    },
+    Op {
+        name: "import_defs",
+        about: "Imports C `#define` register/constant definitions from `header_text`, `header_path` (a .h file or directory), or `dir` into the project's defs.jsonl so non-trivial integer constants print with inline `/* NAME */` comments.",
+        params: &[
+            p("header_path", Kind::Str, "path to a C header file (or directory of headers)"),
+            p("header_text", Kind::Str, "inline C header text containing #define directives"),
+            p("dir", Kind::Str, "directory of C headers (.h/.hh/.hpp/.inc) to scan recursively"),
+            p(
+                "prefix",
+                Kind::Str,
+                "keep only macro names starting with this prefix (other macros still fold)",
+            ),
+            p("group", Kind::Str, "optional logical group name stored on imported entries"),
+            p("include_small", Kind::Bool, "include trivial constants 0..=15 (default false)"),
+            p("dry_run", Kind::Bool, "parse and report counts without writing defs.jsonl"),
+        ],
+    },
+    Op {
+        name: "defs",
+        about: "Lists imported C register/constant #define entries in the project: name, value, group, source. Filter by name (case-insensitive substring), value (exact hex/int), or group. Paged.",
+        params: &[
+            p("name", Kind::Str, "keep defs whose name contains this (ignoring ASCII case)"),
+            p("value", Kind::Address, "keep defs with this exact numeric value (\"0x10200c\" or integer)"),
+            p("group", Kind::Str, "keep defs whose group contains this (ignoring ASCII case)"),
+            LIMIT_P,
+            CURSOR,
         ],
     },
     Op {
@@ -236,6 +347,28 @@ pub(crate) const OPS: &[Op] = &[
         about: "Several requests in one round trip, answered in order: `requests` is an array of request objects (with `op`), at most 64; no nested batch.",
         params: &[req("requests", Kind::Array, "the requests")],
     },
+    Op {
+        name: "diff",
+        about: "Structural and pseudocode diff of the open session binary against a second binary `other`. Without `function`, returns added, removed, unchanged_count, and changed functions ranked by semantic delta (constants, MMIO, strings, callees). With `function`, returns a unified C pseudocode diff.",
+        params: &[
+            req("other", Kind::Str, "path to the second binary to diff against the open session binary"),
+            p("function", Kind::Str, "function name or address `0x...` to produce a unified C diff for"),
+            p("only_changed", Kind::Bool, "omit added and removed function lists (default false)"),
+            LIMIT_P,
+        ],
+    },
+    Op {
+        name: "inspect_container",
+        about: "Inspect GPU and firmware containers (CUDA fatbin/cubin/PTX, AMD AMDGPU/HSACO and Clang offload bundles, PCI Option ROM and NVIDIA VBIOS BIT tables). Inspects `path` when given, else the currently open binary.",
+        params: &[
+            p(
+                "path",
+                Kind::Str,
+                "optional path to inspect (standalone .rom/.vbios/.fatbin/.cubin/.hsaco/ELF/PE; defaults to the open binary)",
+            ),
+            p("extract_dir", Kind::Str, "optional directory to extract discovered container slices into"),
+        ],
+    },
 ];
 
 /// Why a request was not answered: a stable code, a message, the command line's exit code for
@@ -261,7 +394,8 @@ fn failed(code: &'static str, message: impl Into<String>) -> OpError {
 struct Stamp(Vec<Option<(u64, SystemTime)>>);
 
 fn stamp(dir: &Path) -> Stamp {
-    let files = [fd_project::META_FILE, fd_project::ANNOTATIONS_FILE, fd_project::TYPES_FILE];
+    let files =
+        [fd_project::META_FILE, fd_project::ANNOTATIONS_FILE, fd_project::TYPES_FILE, fd_project::DEFS_FILE];
     Stamp(
         files
             .iter()
@@ -513,6 +647,8 @@ pub(crate) struct Server {
     /// form, lower-cased, with the change token they were built at: for searches.
     strings_text: std::cell::OnceCell<(Blob, Blob)>,
     names_text: std::cell::RefCell<Option<(u64, std::rc::Rc<Blob>)>>,
+    /// Cached second binary session and summary for repeated `diff` queries in one session.
+    diff_cache: Option<(String, Option<SystemTime>, Session, fd_diff::DiffSummary)>,
 }
 
 impl Server {
@@ -551,6 +687,7 @@ impl Server {
             sha256: None,
             strings_text: std::cell::OnceCell::new(),
             names_text: std::cell::RefCell::new(None),
+            diff_cache: None,
         })
     }
 
@@ -618,6 +755,9 @@ impl Server {
     }
 
     fn dispatch(&mut self, op: &str, params: &Params<'_>) -> Result<String, OpError> {
+        if op == "inspect_container" {
+            return self.op_inspect_container(params);
+        }
         let mut j = JsonWriter::compact();
         j.begin_object();
         match op {
@@ -635,12 +775,22 @@ impl Server {
             "callers" => self.graph(&mut j, params, true)?,
             "callees" => self.graph(&mut j, params, false)?,
             "common_refs" => self.common_refs(&mut j, params)?,
+            "search_const" => self.search_const(&mut j, params)?,
+            "search_bytes" => self.search_bytes(&mut j, params)?,
+            "read_mem" => self.read_mem(&mut j, params)?,
+            "hw_scan" => self.hw_scan(&mut j, params)?,
+            "decompile_tree" => self.decompile_tree(&mut j, params)?,
+            "hot_trees" => self.hot_trees(&mut j, params)?,
+            "call_path" => self.call_path(&mut j, params)?,
             "annotate" => self.annotate(&mut j, params)?,
+            "import_defs" => self.import_defs(&mut j, params)?,
+            "defs" => self.defs(&mut j, params)?,
             "project_init" => self.project_init(&mut j)?,
             "project_check" => self.project_check(&mut j)?,
             "project_status" => self.project_status(&mut j)?,
             "changes_since" => self.changes_since(&mut j, params)?,
             "batch" => self.batch(&mut j, params)?,
+            "diff" => self.op_diff(&mut j, params)?,
             _ => return Err(bad("unknown-op", format!("no operation `{op}`"))),
         }
         j.end_object();
@@ -708,7 +858,7 @@ impl Server {
         let stats = self.resident.open_stats();
         j.str_field("binary", &self.file);
         j.str_field("format", &format!("{:?}", session.image().format()));
-        j.str_field("abi", if session.abi().args_share_positions { "win64" } else { "sysv" });
+        j.str_field("abi", session.abi().name);
         j.u64_field("functions", session.program().num_functions() as u64);
         match session.project() {
             Some(b) => j.str_field("project", &b.project.dir.display().to_string()),
@@ -1176,6 +1326,218 @@ impl Server {
         Ok(())
     }
 
+    fn search_const(&self, j: &mut JsonWriter, params: &Params<'_>) -> Result<(), OpError> {
+        let value = params.address("value")?;
+        let min_p = params.address("min")?;
+        let max_p = params.address("max")?;
+        let (min, max) = match (value, min_p, max_p) {
+            (Some(v), None, None) => (v, v),
+            (None, Some(lo), Some(hi)) => {
+                if lo > hi {
+                    return Err(bad("bad-param", format!("`min` ({lo:#x}) must be <= `max` ({hi:#x})")));
+                }
+                (lo, hi)
+            }
+            (Some(_), _, _) => {
+                return Err(bad("bad-param", "give either `value` or `min`+`max`, not both"));
+            }
+            _ => {
+                return Err(bad("bad-param", "give `value` or both `min` and `max`"));
+            }
+        };
+        let func = if params.get("function").is_some() { Some(self.select(params)?) } else { None };
+        let name_lower = params.str("name")?.map(str::to_lowercase);
+        let kind = match params.str("kind")? {
+            None => None,
+            Some(k) => Some(fd_pipeline::hw::ConstKind::parse(k).ok_or_else(|| {
+                bad("bad-param", format!("`kind`: expected imm, disp or mem_disp, not `{k}`"))
+            })?),
+        };
+        let query = fd_pipeline::hw::ConstQuery {
+            min,
+            max,
+            func,
+            name_lower: name_lower.as_deref(),
+            kind,
+            cursor: params.cursor()?,
+            limit: params.limit()?,
+        };
+        let res = fd_pipeline::hw::search_const(self.session(), &query);
+        j.array_field("matches");
+        for hit in &res.hits {
+            j.begin_object();
+            j.str_field("function", &hit.func_addr.to_string());
+            j.str_field("name", &hit.name);
+            j.str_field("insn_addr", &hit.insn_addr.to_string());
+            j.str_field("value", &format!("{:#x}", hit.value));
+            j.str_field("kind", hit.kind.name());
+            j.str_field("disasm", &hit.disasm);
+            j.end_object();
+        }
+        j.end_array();
+        write_page_end(j, res.total, res.next);
+        Ok(())
+    }
+
+    fn search_bytes(&self, j: &mut JsonWriter, params: &Params<'_>) -> Result<(), OpError> {
+        let pat_str =
+            params.str("pattern")?.ok_or_else(|| bad("bad-param", "`search_bytes` needs `pattern`"))?;
+        let pattern = fd_pipeline::hw::BytePattern::parse(pat_str)
+            .map_err(|e| bad("bad-param", format!("`pattern`: {e}")))?;
+        let section = params.str("section")?;
+        let exec_only = params.flag("exec_only", false)?;
+        let res = fd_pipeline::hw::search_bytes(
+            self.session(),
+            &pattern,
+            section,
+            exec_only,
+            params.cursor()?,
+            params.limit()?,
+        );
+        j.array_field("matches");
+        for hit in &res.hits {
+            j.begin_object();
+            j.str_field("address", &hit.address.to_string());
+            match &hit.section {
+                Some(s) => j.str_field("section", s),
+                None => j.null_field("section"),
+            }
+            match &hit.function {
+                Some((va, name)) => {
+                    j.object_field("function");
+                    j.str_field("address", &va.to_string());
+                    j.str_field("name", name);
+                    j.end_object();
+                }
+                None => j.null_field("function"),
+            }
+            j.str_field("matched_hex", &hit.matched_hex);
+            j.end_object();
+        }
+        j.end_array();
+        j.bool_field("truncated", res.truncated);
+        write_page_end(j, res.total, res.next);
+        Ok(())
+    }
+
+    fn read_mem(&self, j: &mut JsonWriter, params: &Params<'_>) -> Result<(), OpError> {
+        let va = params.address("address")?.ok_or_else(|| bad("bad-param", "`read_mem` needs `address`"))?;
+        let length = match params.uint("length")? {
+            None => fd_pipeline::hw::READ_MEM_DEFAULT,
+            Some(0) => return Err(bad("bad-param", "`length` must be at least 1")),
+            Some(n) => (n as usize).min(fd_pipeline::hw::READ_MEM_MAX),
+        };
+        let format = match params.str("format")? {
+            None => fd_pipeline::hw::MemFormat::Hex,
+            Some(f) => fd_pipeline::hw::MemFormat::parse(f).ok_or_else(|| {
+                bad(
+                    "bad-param",
+                    format!("`format`: expected hex, u8, u16, u32, u64, ptrs, ascii or utf16, not `{f}`"),
+                )
+            })?,
+        };
+        let res =
+            fd_pipeline::hw::read_mem(self.session(), va, length, format).map_err(|e| bad("not-found", e))?;
+        fd_pipeline::hw::write_read_mem_json(j, &res);
+        Ok(())
+    }
+
+    fn hw_scan(&self, j: &mut JsonWriter, params: &Params<'_>) -> Result<(), OpError> {
+        let limit = match params.uint("limit")? {
+            None => fd_pipeline::hw::HW_SCAN_DEFAULT_LIMIT,
+            Some(n) => (n as usize).clamp(1, fd_pipeline::hw::HW_SCAN_MAX_LIMIT),
+        };
+        let report = fd_pipeline::hw::hw_scan(self.session(), limit);
+        fd_pipeline::hw::write_hw_scan_json(j, &report);
+        Ok(())
+    }
+
+    fn decompile_tree(&self, j: &mut JsonWriter, params: &Params<'_>) -> Result<(), OpError> {
+        let root = self.select(params)?;
+        let depth = (params.uint("depth")?.unwrap_or(fd_pipeline::tree::TREE_DEFAULT_DEPTH as u64) as usize)
+            .clamp(1, fd_pipeline::tree::TREE_MAX_DEPTH);
+        let direction = match params.str("direction")? {
+            None => fd_pipeline::tree::TreeDirection::Callees,
+            Some(d) => fd_pipeline::tree::TreeDirection::parse(d).ok_or_else(|| {
+                bad("bad-param", format!("`direction`: expected callees, callers or both, not `{d}`"))
+            })?,
+        };
+        let max_functions =
+            (params.uint("max_functions")?.unwrap_or(fd_pipeline::tree::TREE_DEFAULT_MAX_FUNCS as u64)
+                as usize)
+                .clamp(1, fd_pipeline::tree::TREE_MAX_FUNCS);
+        let max_bytes =
+            (params.uint("max_bytes")?.unwrap_or(TEXT_BYTES as u64) as usize).clamp(256, TEXT_BYTES_MAX);
+        let skip_library = params.flag("skip_library", true)?;
+        let rank_by = match params.str("rank_by")? {
+            None => fd_pipeline::tree::RankBy::Activity,
+            Some(r) => fd_pipeline::tree::RankBy::parse(r)
+                .ok_or_else(|| bad("bad-param", format!("`rank_by`: expected activity or bfs, not `{r}`")))?,
+        };
+        let opts = fd_pipeline::tree::DecompileTreeOptions {
+            root,
+            depth,
+            direction,
+            max_functions,
+            max_bytes,
+            skip_library,
+            rank_by,
+        };
+        let mut worker = self.resident.worker();
+        let res = fd_pipeline::tree::decompile_tree(self.session(), &opts, |fid| {
+            self.resident.render(fid, &mut worker, TextOptions::default()).text
+        });
+        fd_pipeline::tree::write_decompile_tree_json(j, &res);
+        Ok(())
+    }
+
+    fn hot_trees(&self, j: &mut JsonWriter, params: &Params<'_>) -> Result<(), OpError> {
+        let depth = (params.uint("depth")?.unwrap_or(fd_pipeline::tree::HOT_DEFAULT_DEPTH as u64) as usize)
+            .clamp(1, fd_pipeline::tree::TREE_MAX_DEPTH);
+        let limit = (params.uint("limit")?.unwrap_or(fd_pipeline::tree::HOT_DEFAULT_LIMIT as u64) as usize)
+            .clamp(1, fd_pipeline::tree::HOT_MAX_LIMIT);
+        let role = match params.str("role")? {
+            None => fd_pipeline::tree::HotRoleFilter::All,
+            Some(r) => fd_pipeline::tree::HotRoleFilter::parse(r)
+                .ok_or_else(|| bad("bad-param", format!("`role`: expected all, entry or hub, not `{r}`")))?,
+        };
+        let skip_library = params.flag("skip_library", true)?;
+        let res = fd_pipeline::tree::hot_trees(self.session(), depth, limit, role, skip_library);
+        fd_pipeline::tree::write_hot_trees_json(j, &res);
+        Ok(())
+    }
+
+    fn call_path(&self, j: &mut JsonWriter, params: &Params<'_>) -> Result<(), OpError> {
+        let from_str = params.str("from")?.ok_or_else(|| bad("bad-param", "`call_path` needs `from`"))?;
+        let to_str = params.str("to")?.ok_or_else(|| bad("bad-param", "`call_path` needs `to`"))?;
+        let from = fd_pipeline::tree::resolve_func_target(self.session(), from_str)
+            .map_err(|e| bad("not-found", format!("`from`: {e}")))?;
+        let max_depth = (params.uint("max_depth")?.unwrap_or(fd_pipeline::tree::PATH_DEFAULT_DEPTH as u64)
+            as usize)
+            .clamp(1, fd_pipeline::tree::PATH_MAX_DEPTH);
+        let max_paths =
+            (params.uint("max_paths")?.unwrap_or(fd_pipeline::tree::PATH_DEFAULT_MAX_PATHS as u64) as usize)
+                .clamp(1, fd_pipeline::tree::PATH_MAX_PATHS);
+        let decompile = params.flag("decompile", false)?;
+        let max_bytes =
+            (params.uint("max_bytes")?.unwrap_or(TEXT_BYTES as u64) as usize).clamp(256, TEXT_BYTES_MAX);
+        let mut worker = self.resident.worker();
+        let opts = fd_pipeline::tree::CallPathOptions {
+            from,
+            to: to_str,
+            max_depth,
+            max_paths,
+            decompile,
+            max_bytes,
+        };
+        let res = fd_pipeline::tree::call_path(self.session(), &opts, |fid| {
+            self.resident.render(fid, &mut worker, TextOptions::default()).text
+        })
+        .map_err(|e| bad("not-found", format!("`to`: {e}")))?;
+        fd_pipeline::tree::write_call_path_json(j, &res);
+        Ok(())
+    }
+
     fn need_project(&self) -> Result<(), OpError> {
         if self.dir.join(fd_project::META_FILE).exists() {
             return Ok(());
@@ -1245,6 +1607,103 @@ impl Server {
         }
         j.u64_field("token", self.token());
         j.f64_field("ms", clock.elapsed().as_secs_f64() * 1e3, 1);
+        Ok(())
+    }
+
+    fn import_defs(&mut self, j: &mut JsonWriter, params: &Params<'_>) -> Result<(), OpError> {
+        self.need_project()?;
+        let dry = params.flag("dry_run", false)?;
+        let include_small = params.flag("include_small", false)?;
+        let header_path = params.str("header_path")?;
+        let header_text = params.str("header_text")?;
+        let dir = params.str("dir")?;
+        let given =
+            [header_path.is_some(), header_text.is_some(), dir.is_some()].into_iter().filter(|&b| b).count();
+        if given != 1 {
+            return Err(bad("bad-param", "give exactly one of `header_path`, `header_text` and `dir`"));
+        }
+        let session = self.resident.session();
+        let (project, _) =
+            fd_pipeline::read_project(session, &self.dir, self.force).map_err(|e| bad("project", e))?;
+        let clock = Instant::now();
+        let seed_env: std::collections::HashMap<String, u64> =
+            project.defs.entries().map(|e| (e.name.clone(), e.value)).collect();
+        let opts = fd_project::ImportOptions {
+            prefix: params.str("prefix")?,
+            group: params.str("group")?,
+            source: header_text.map(|_| "<inline>"),
+            include_small,
+        };
+        let extracted = match (header_path, header_text, dir) {
+            (Some(path), None, None) => {
+                let p = Path::new(path);
+                if p.is_dir() {
+                    fd_project::defs::extract_c_dir(p, &opts, Some(&seed_env))
+                } else {
+                    fd_project::defs::extract_c_file(p, &opts, Some(&seed_env))
+                }
+                .map_err(|e| bad("io", e))?
+            }
+            (None, Some(text), None) => fd_project::defs::extract_c_defs(text, &opts, Some(&seed_env)),
+            (None, None, Some(d)) => fd_project::defs::extract_c_dir(Path::new(d), &opts, Some(&seed_env))
+                .map_err(|e| bad("io", e))?,
+            _ => unreachable!(),
+        };
+        let imported =
+            fd_pipeline::annotate_defs(&self.dir, &project, extracted, dry).map_err(|e| failed("io", e))?;
+        if imported.written > 0 {
+            self.reload()?;
+        }
+        j.bool_field("dry_run", imported.dry_run);
+        j.u64_field("scanned", imported.stats.scanned_defines as u64);
+        j.u64_field("imported", imported.stats.imported as u64);
+        j.u64_field("written", imported.written as u64);
+        j.u64_field("added", imported.added as u64);
+        j.u64_field("updated", imported.updated as u64);
+        j.u64_field("unchanged", imported.unchanged as u64);
+        j.u64_field("skipped_function_like", imported.stats.skipped_function_like as u64);
+        j.u64_field("skipped_small", imported.stats.skipped_small as u64);
+        j.u64_field("skipped_prefix", imported.stats.skipped_prefix as u64);
+        j.u64_field("skipped_unevaluable", imported.stats.skipped_unevaluable as u64);
+        j.u64_field("total_defs", imported.total_defs as u64);
+        j.array_field("sample");
+        for (name, val) in &imported.sample {
+            j.begin_object();
+            j.str_field("name", name);
+            j.str_field("value", &format!("{val:#x}"));
+            j.end_object();
+        }
+        j.end_array();
+        j.u64_field("token", self.token());
+        j.f64_field("ms", clock.elapsed().as_secs_f64() * 1e3, 1);
+        Ok(())
+    }
+
+    fn defs(&self, j: &mut JsonWriter, params: &Params<'_>) -> Result<(), OpError> {
+        let name = params.str("name")?;
+        let value = params.address("value")?;
+        let group = params.str("group")?;
+        let empty = fd_project::DefTable::default();
+        let table = self.session().project().map_or(&empty, |b| &b.project.defs);
+        let rows = table.query(name, value, group);
+        let (range, next) = page(rows.len(), params.cursor()?, params.limit()?);
+        j.array_field("defs");
+        for e in &rows[range] {
+            j.begin_object();
+            j.str_field("name", &e.name);
+            j.str_field("value", &format!("{:#x}", e.value));
+            match &e.group {
+                Some(g) => j.str_field("group", g),
+                None => j.null_field("group"),
+            }
+            match &e.source {
+                Some(s) => j.str_field("source", s),
+                None => j.null_field("source"),
+            }
+            j.end_object();
+        }
+        j.end_array();
+        write_page_end(j, rows.len(), next);
         Ok(())
     }
 
@@ -1340,6 +1799,72 @@ impl Server {
         }
         j.end_array();
         Ok(())
+    }
+
+    fn op_diff(&mut self, j: &mut JsonWriter, params: &Params<'_>) -> Result<(), OpError> {
+        let other = params.str("other")?.ok_or_else(|| bad("bad-param", "`diff` needs `other`"))?;
+        let only_changed = params.flag("only_changed", false)?;
+        let limit = params.limit()?;
+        let function = params.str("function")?;
+
+        let mtime = std::fs::metadata(other).and_then(|m| m.modified()).ok();
+        let cache_hit = self
+            .diff_cache
+            .as_ref()
+            .is_some_and(|(cached_path, cached_mtime, _, _)| cached_path == other && *cached_mtime == mtime);
+
+        if !cache_hit {
+            let mut opts_b = self.resident.session().options().clone();
+            opts_b.project = None;
+            opts_b.project_dir = None;
+            opts_b.keep_names = false;
+            let session_b = fd_pipeline::open(other, &opts_b)
+                .map_err(|e| bad("bad-input", format!("cannot open `{other}`: {e}")))?;
+            let summary = fd_diff::diff_sessions(
+                self.resident.session(),
+                &session_b,
+                &self.file,
+                other,
+                &fd_diff::DiffOptions::default(),
+            );
+            self.diff_cache = Some((other.to_string(), mtime, session_b, summary));
+        }
+
+        let (_, _, session_b, summary) = self.diff_cache.as_ref().expect("diff cache populated");
+        if let Some(query) = function {
+            let resident = &self.resident;
+            let render_a = |id: FuncId| {
+                let mut worker = resident.worker();
+                resident.render(id, &mut worker, TextOptions::default()).text
+            };
+            let Some(fdiff) = fd_diff::diff_function_with_renderer(
+                resident.session(),
+                session_b,
+                summary,
+                query,
+                3,
+                Some(&render_a),
+            ) else {
+                return Err(bad("not-found", format!("no function `{query}` found in either binary")));
+            };
+            fdiff.write_json_fields(j);
+        } else {
+            summary.write_json_fields(j, only_changed, limit);
+        }
+        Ok(())
+    }
+
+    fn op_inspect_container(&self, params: &Params<'_>) -> Result<String, OpError> {
+        let target = params.str("path")?.unwrap_or(&self.file);
+        let (data, report) = fd_containers::inspect_file(target)
+            .map_err(|e| bad("bad-input", format!("cannot read `{target}`: {e}")))?;
+        let extracted = if let Some(dir) = params.str("extract_dir")? {
+            fd_containers::extract_slices(&data, &report, dir)
+                .map_err(|e| failed("extract", format!("cannot extract slices to `{dir}`: {e}")))?
+        } else {
+            Vec::new()
+        };
+        Ok(report.to_json(true, &extracted))
     }
 
     /// The response line to one request object.

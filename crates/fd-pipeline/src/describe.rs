@@ -67,7 +67,7 @@ pub fn write_decompile_fields(j: &mut JsonWriter, session: &Session, output: &Fu
         j.begin_object();
         let fallback = format!("a{}", k + 1);
         j.str_field("name", p.name.unwrap_or(&fallback));
-        j.str_field("location", &location(p.loc));
+        j.str_field("location", &location(session.isa(), p.loc));
         let user_named = user.is_some_and(|u| u.params.iter().any(|q| q.0 as usize == k + 1));
         let status = if asserted || user_named {
             "asserted"
@@ -97,7 +97,7 @@ pub fn write_decompile_fields(j: &mut JsonWriter, session: &Session, output: &Fu
     );
     j.array_field("also_read");
     for reg in extra.iter() {
-        j.str_element(fd_x86::ISA.reg_name(reg));
+        j.str_element(session.isa().reg_name(reg));
     }
     j.end_array();
     j.array_field("also_read_by");
@@ -118,7 +118,7 @@ pub fn write_decompile_fields(j: &mut JsonWriter, session: &Session, output: &Fu
         Some((regs, likely)) => {
             j.object_field("result");
             match regs.first() {
-                Some(&r) => j.str_field("location", fd_x86::ISA.reg_name(r)),
+                Some(&r) => j.str_field("location", session.isa().reg_name(r)),
                 None => j.null_field("location"),
             }
             j.bool_field("void", regs.is_empty());
@@ -302,9 +302,9 @@ fn signature_line(text: &str) -> Option<&str> {
     lines.find(|l| !l.starts_with("//")).map(str::trim)
 }
 
-fn location(loc: ParamLoc) -> String {
+fn location(isa: &fd_ir::IsaDesc, loc: ParamLoc) -> String {
     match loc {
-        ParamLoc::Reg(r) => fd_x86::ISA.reg_name(r).to_string(),
+        ParamLoc::Reg(r) => isa.reg_name(r).to_string(),
         ParamLoc::Stack(off) => format!("stack+{off:#x}"),
     }
 }

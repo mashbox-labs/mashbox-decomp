@@ -251,6 +251,9 @@ pub enum SymbolSource {
     PeCoff,
     PeExport,
     MachoSymtab,
+    /// Synthesised by the loader when the format implies a well-known symbol (e.g., Windows
+    /// native driver `DriverEntry`).
+    Synthetic,
 }
 
 /// A symbol defined in the image. `name` is the raw linkage name (no demangling).

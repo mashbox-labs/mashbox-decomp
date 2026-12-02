@@ -14,6 +14,7 @@
 mod build;
 mod eh_frame;
 mod elf;
+mod elf_rel;
 mod image;
 mod macho;
 mod macho_fixups;

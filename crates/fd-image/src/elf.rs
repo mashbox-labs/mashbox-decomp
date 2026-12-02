@@ -23,6 +23,7 @@ const ET_EXEC: u16 = 2;
 const ET_DYN: u16 = 3;
 const ET_CORE: u16 = 4;
 const EM_X86_64: u16 = 62;
+const EM_AARCH64: u16 = 183;
 
 const PT_LOAD: u32 = 1;
 const PT_DYNAMIC: u32 = 2;
@@ -95,17 +96,24 @@ const R_X86_64_JUMP_SLOT: u32 = 7;
 const R_X86_64_RELATIVE: u32 = 8;
 const R_X86_64_IRELATIVE: u32 = 37;
 
+const R_AARCH64_ABS64: u32 = 257;
+const R_AARCH64_COPY: u32 = 1024;
+const R_AARCH64_GLOB_DAT: u32 = 1025;
+const R_AARCH64_JUMP_SLOT: u32 = 1026;
+const R_AARCH64_RELATIVE: u32 = 1027;
+const R_AARCH64_IRELATIVE: u32 = 1032;
+
 const NT_GNU_BUILD_ID: u32 = 3;
 
 /// A byte range of the file.
 #[derive(Clone, Copy, Default)]
-struct Span {
-    off: u64,
-    size: u64,
+pub(crate) struct Span {
+    pub(crate) off: u64,
+    pub(crate) size: u64,
 }
 
 impl Span {
-    fn end(self) -> u64 {
+    pub(crate) fn end(self) -> u64 {
         self.off.saturating_add(self.size)
     }
 }
@@ -218,8 +226,11 @@ struct Segments {
 pub(crate) fn load(data: &[u8]) -> Result<Builder<'_>, LoadError> {
     let header = read::slice(data, 0, EHDR_SIZE)
         .ok_or(LoadError::Malformed { what: "ELF header truncated", at: data.len() as u64 })?;
-    check_supported(header)?;
-    let mut b = Builder::new(data, Format::Elf, Arch::X86_64, Abi::SysV);
+    let (arch, kind) = check_supported(header)?;
+    if kind == ET_REL {
+        return crate::elf_rel::load(data, header);
+    }
+    let mut b = Builder::new(data, Format::Elf, arch, Abi::SysV);
 
     let segments = load_segments(&mut b, header)?;
     let sections = load_sections(&mut b, header);
@@ -250,7 +261,7 @@ pub(crate) fn load(data: &[u8]) -> Result<Builder<'_>, LoadError> {
     Ok(b)
 }
 
-fn check_supported(header: &[u8]) -> Result<(), LoadError> {
+fn check_supported(header: &[u8]) -> Result<(Arch, u16), LoadError> {
     let unsupported = |found: String| Err(LoadError::Unsupported { found });
     let (class, encoding) = (header[4], header[5]);
     let machine_field =
@@ -262,14 +273,17 @@ fn check_supported(header: &[u8]) -> Result<(), LoadError> {
         (2, 2) => return unsupported(format!("big-endian ELF64 ({machine})")),
         _ => return Err(LoadError::Malformed { what: "invalid ELF class or data encoding", at: 4 }),
     }
-    if machine_field != EM_X86_64 {
-        return unsupported(format!("ELF64 for {machine}"));
-    }
+    let arch = match machine_field {
+        EM_X86_64 => Arch::X86_64,
+        EM_AARCH64 => Arch::Aarch64,
+        _ => return unsupported(format!("ELF64 for {machine}")),
+    };
     match le16(header, 16) {
-        ET_EXEC | ET_DYN => Ok(()),
-        ET_REL => unsupported("ELF64 x86-64 relocatable object (ET_REL), not a linked image".to_string()),
-        ET_CORE => unsupported("ELF64 x86-64 core dump (ET_CORE)".to_string()),
-        other => unsupported(format!("ELF64 x86-64 file of type {other:#x}")),
+        kind @ (ET_EXEC | ET_DYN) => Ok((arch, kind)),
+        ET_REL if arch == Arch::X86_64 => Ok((arch, ET_REL)),
+        ET_REL => unsupported(format!("ELF64 {machine} relocatable object (ET_REL), not a linked image")),
+        ET_CORE => unsupported(format!("ELF64 {machine} core dump (ET_CORE)")),
+        other => unsupported(format!("ELF64 {machine} file of type {other:#x}")),
     }
 }
 
@@ -718,34 +732,60 @@ fn load_rela(b: &mut Builder<'_>, table: Span, dynsym: SymTab, versions: &Versio
     if clamped {
         b.warn(Table::Relocations, "relocation table truncated", table.off);
     }
+    let is_arm64 = b.t.arch == Arch::Aarch64;
+    let (r_rel, r_irel, r_abs64, r_glob, r_jmp, r_copy) = if is_arm64 {
+        (
+            R_AARCH64_RELATIVE,
+            R_AARCH64_IRELATIVE,
+            R_AARCH64_ABS64,
+            R_AARCH64_GLOB_DAT,
+            R_AARCH64_JUMP_SLOT,
+            R_AARCH64_COPY,
+        )
+    } else {
+        (
+            R_X86_64_RELATIVE,
+            R_X86_64_IRELATIVE,
+            R_X86_64_64,
+            R_X86_64_GLOB_DAT,
+            R_X86_64_JUMP_SLOT,
+            R_X86_64_COPY,
+        )
+    };
     for rela in relocs {
         let (slot, info, addend) = (le64(rela, 0), le64(rela, 8), le64(rela, 16));
         let (kind, symbol) = (info as u32, info >> 32);
-        match kind {
-            R_X86_64_RELATIVE => b.t.pointer_slots.push(PointerSlot { slot, target: addend }),
-            R_X86_64_IRELATIVE => {
-                b.t.ifunc_slots.push(PointerSlot { slot, target: addend });
-                if b.t.map.is_executable(addend) {
-                    b.hint(addend, 0, HintSource::IfuncResolver, HintFlags::NONE);
-                }
+        if kind == r_rel {
+            b.t.pointer_slots.push(PointerSlot { slot, target: addend });
+        } else if kind == r_irel {
+            b.t.ifunc_slots.push(PointerSlot { slot, target: addend });
+            if b.t.map.is_executable(addend) {
+                b.hint(addend, 0, HintSource::IfuncResolver, HintFlags::NONE);
             }
-            R_X86_64_64 | R_X86_64_GLOB_DAT | R_X86_64_JUMP_SLOT | R_X86_64_COPY => {
-                let sym = symbol
-                    .checked_mul(SYM_SIZE as u64)
-                    .filter(|&off| symbol != 0 && off < dynsym.syms.size)
-                    .and_then(|off| read::slice(data, dynsym.syms.off.checked_add(off)?, SYM_SIZE as u64));
-                let Some(sym) = sym.map(Sym::parse) else {
-                    b.warn(
-                        Table::Relocations,
-                        "relocation names a symbol outside the dynamic symbol table",
-                        slot,
-                    );
-                    continue;
-                };
-                symbol_relocation(b, kind, slot, addend, symbol, &sym, dynsym, versions);
-            }
-            // TLS offsets and the rest patch values, not code or data pointers.
-            _ => {}
+        } else if kind == r_abs64 || kind == r_glob || kind == r_jmp || kind == r_copy {
+            let sym = symbol
+                .checked_mul(SYM_SIZE as u64)
+                .filter(|&off| symbol != 0 && off < dynsym.syms.size)
+                .and_then(|off| read::slice(data, dynsym.syms.off.checked_add(off)?, SYM_SIZE as u64));
+            let Some(sym) = sym.map(Sym::parse) else {
+                b.warn(
+                    Table::Relocations,
+                    "relocation names a symbol outside the dynamic symbol table",
+                    slot,
+                );
+                continue;
+            };
+            symbol_relocation(
+                b,
+                kind == r_abs64,
+                kind == r_copy,
+                slot,
+                addend,
+                symbol,
+                &sym,
+                dynsym,
+                versions,
+            );
         }
     }
 }
@@ -753,7 +793,8 @@ fn load_rela(b: &mut Builder<'_>, table: Span, dynsym: SymTab, versions: &Versio
 #[allow(clippy::too_many_arguments)]
 fn symbol_relocation(
     b: &mut Builder<'_>,
-    kind: u32,
+    is_abs64: bool,
+    is_copy: bool,
     slot: u64,
     addend: u64,
     symbol: u64,
@@ -764,7 +805,7 @@ fn symbol_relocation(
     if sym.kind == STT_TLS {
         return;
     }
-    if kind == R_X86_64_64 && sym.is_defined() {
+    if is_abs64 && sym.is_defined() {
         // A pointer to a symbol of this image. Another module could interpose it; like every
         // static tool we take the local definition.
         b.t.pointer_slots.push(PointerSlot { slot, target: sym.value.wrapping_add(addend) });
@@ -775,7 +816,7 @@ fn symbol_relocation(
         return;
     };
     let mut row = ImportRow::new(Name::EMPTY, name, slot);
-    if kind == R_X86_64_64 {
+    if is_abs64 {
         row.addend = addend as i64;
     }
     if let Some((library, version)) = versions.of_symbol(b.data, symbol) {
@@ -785,7 +826,7 @@ fn symbol_relocation(
     if sym.bind == STB_WEAK {
         row.flags |= IMPORT_WEAK;
     }
-    if kind == R_X86_64_COPY {
+    if is_copy {
         row.flags |= IMPORT_COPY;
     } else if sym.is_defined() && sym.kind != STT_GNU_IFUNC {
         row.defined_at = sym.value;
@@ -881,10 +922,14 @@ fn load_symbols(b: &mut Builder<'_>, tab: SymTab, source: SymbolSource) {
 /// Entries that fail either test (the PLT0 header, IBT `.plt` entries, IRELATIVE entries) are not
 /// stubs.
 fn scan_plt(b: &mut Builder<'_>, section: VaRange) {
-    const ENDBR64: [u8; 4] = [0xf3, 0x0f, 0x1e, 0xfa];
     let Some(mapped) = b.t.map.tail(b.data, section.va) else { return };
     let len = usize::try_from(section.size).map_or(mapped.len(), |n| n.min(mapped.len()));
     let Some(bytes) = mapped.get(..len) else { return };
+    if b.t.arch == Arch::Aarch64 {
+        scan_plt_arm64(b, section.va, bytes);
+        return;
+    }
+    const ENDBR64: [u8; 4] = [0xf3, 0x0f, 0x1e, 0xfa];
     for (index, entry) in bytes.chunks(8).enumerate() {
         let entry_off = index * 8;
         let mut at = entry_off;
@@ -903,6 +948,37 @@ fn scan_plt(b: &mut Builder<'_>, section: VaRange) {
         if let Some(import) = b.t.import_index_by_slot(slot) {
             b.stub(section.va.wrapping_add(entry_off as u64), import);
         }
+    }
+}
+
+/// Scans an AArch64 ELF `.plt` for `[bti c]; adrp x16, page; ldr x17, [x16, #off]; add x16, ...; br x17` stubs.
+fn scan_plt_arm64(b: &mut Builder<'_>, base: u64, bytes: &[u8]) {
+    let mut off = 0usize;
+    while off + 12 <= bytes.len() {
+        let entry_va = base.wrapping_add(off as u64);
+        let Some(w0) = read::u32(bytes, off as u64) else { break };
+        // Optional BTI c (`0xd503245f`) prefix
+        let adrp_off = if (w0 & 0xffff_ff3f) == 0xd503_241f { off + 4 } else { off };
+        let Some(adrp) = read::u32(bytes, adrp_off as u64) else { break };
+        if (adrp & 0x9f00_0000) == 0x9000_0000 {
+            let reg = adrp & 0x1f;
+            let adrp_va = base.wrapping_add(adrp_off as u64);
+            let imm21 = (((adrp >> 5) & 0x7_ffff) << 2) | ((adrp >> 29) & 3);
+            let page_delta = (((imm21 << 11) as i32) >> 11) as i64 * 4096;
+            let page = (adrp_va & !0xfff).wrapping_add(page_delta as u64);
+            if let Some(ldr) = read::u32(bytes, adrp_off as u64 + 4)
+                && (ldr & 0xffc0_0000) == 0xf940_0000
+                && ((ldr >> 5) & 0x1f) == reg
+            {
+                let slot = page.wrapping_add(u64::from((ldr >> 10) & 0xfff) * 8);
+                if let Some(import) = b.t.import_index_by_slot(slot) {
+                    b.stub(entry_va, import);
+                    off = adrp_off + 12;
+                    continue;
+                }
+            }
+        }
+        off += 4;
     }
 }
 
@@ -997,7 +1073,7 @@ fn load_debug(b: &mut Builder<'_>, segments: &Segments, sections: &SectionInfo) 
 }
 
 /// File range of the `NT_GNU_BUILD_ID` descriptor among the notes in `span`.
-fn find_build_id(data: &[u8], span: Span) -> Option<(u64, u64)> {
+pub(crate) fn find_build_id(data: &[u8], span: Span) -> Option<(u64, u64)> {
     let notes = read::slice(data, span.off, span.size)?;
     let mut pos = 0u64;
     while let Some(note) = read::slice(notes, pos, 12) {

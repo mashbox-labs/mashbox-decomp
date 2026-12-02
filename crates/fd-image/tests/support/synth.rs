@@ -139,6 +139,7 @@ pub struct Pe {
     pub machine: u16,
     pub optional_magic: u16,
     pub entry_rva: u32,
+    pub subsystem: u16,
     pub section_alignment: u32,
     pub size_of_headers: u32,
     pub sections: Vec<PeSection>,
@@ -154,6 +155,7 @@ impl Default for Pe {
             machine: 0x8664,
             optional_magic: 0x20b,
             entry_rva: 0,
+            subsystem: 3,
             section_alignment: 0x1000,
             size_of_headers: 0x400,
             sections: Vec::new(),
@@ -193,6 +195,7 @@ impl Pe {
         out.pad_to(optional + 56);
         let image_size = self.sections.iter().map(|s| s.rva + s.virtual_size).max().unwrap_or(0x1000);
         out.u32(image_size.next_multiple_of(0x1000)).u32(self.size_of_headers);
+        out.pad_to(optional + 68).u16(self.subsystem);
         out.pad_to(optional + 108).u32(16);
         for (rva, size) in self.dirs {
             out.u32(rva).u32(size);

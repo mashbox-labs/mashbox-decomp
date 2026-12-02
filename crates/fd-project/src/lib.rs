@@ -15,6 +15,7 @@
 //! the binary (addresses, identifiers, anchors) is `fd-pipeline`'s.
 
 pub mod ctype;
+pub mod defs;
 pub mod json;
 pub mod record;
 pub mod sha256;
@@ -24,6 +25,7 @@ use std::fmt;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
+pub use defs::{DEFS_FILE, DefEntry, DefTable, ExtractStats, ExtractedDefs, ImportOptions};
 pub use record::{Prop, Record, Subject};
 
 use ctype::{Abi, Signature, TypeId, TypeStore};
@@ -265,6 +267,8 @@ pub struct Project {
     pub types: TypeStore,
     /// The C of each `sig` and `type` record, read against `types` (only those that read).
     pub typed: BTreeMap<(Subject, Prop), Typed>,
+    /// Imported C register/constant `#define` map (`defs.jsonl`), for inline emitter comments.
+    pub defs: DefTable,
     /// Every finding, sorted by file and line.
     pub problems: Vec<Problem>,
 }
@@ -326,12 +330,26 @@ impl Project {
         let meta = Meta::parse(&meta_text).map_err(|(l, m)| OpenError::Meta(meta_path.clone(), l, m))?;
         let types = read_bounded(&dir.join(TYPES_FILE))?.unwrap_or_default();
         let annotations = read_bounded(&dir.join(ANNOTATIONS_FILE))?.unwrap_or_default();
-        Ok(Project::from_texts(dir.to_path_buf(), meta, abi, &types, &annotations))
+        let defs = read_bounded(&dir.join(DEFS_FILE))?.unwrap_or_default();
+        Ok(Project::from_texts_with_defs(dir.to_path_buf(), meta, abi, &types, &annotations, &defs))
     }
 
     /// A project from the texts of its files (`load` reads them; tests and `annotate` build
     /// one in memory).
     pub fn from_texts(dir: PathBuf, meta: Meta, abi: Abi, types_h: &str, annotations: &str) -> Project {
+        Project::from_texts_with_defs(dir, meta, abi, types_h, annotations, "")
+    }
+
+    /// Like [`from_texts`](Self::from_texts), also reading `defs.jsonl` text.
+    pub fn from_texts_with_defs(
+        dir: PathBuf,
+        meta: Meta,
+        abi: Abi,
+        types_h: &str,
+        annotations: &str,
+        defs_jsonl: &str,
+    ) -> Project {
+        let (defs, def_problems) = DefTable::parse_jsonl(defs_jsonl);
         let mut project = Project {
             dir,
             types: TypeStore::new(abi),
@@ -341,7 +359,8 @@ impl Project {
             shadowed: 0,
             retracted: 0,
             typed: BTreeMap::new(),
-            problems: Vec::new(),
+            defs,
+            problems: def_problems,
         };
         let lines: Vec<(u32, &str)> = annotations
             .lines()

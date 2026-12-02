@@ -279,6 +279,7 @@ pub(crate) fn write_status_json(j: &mut JsonWriter, session: &Session, st: &Stat
     j.u64_field("enums", store.enums.iter().filter(|e| !e.name.is_empty()).count() as u64);
     j.u64_field("typedefs", store.typedefs.len() as u64);
     j.end_object();
+    j.u64_field("defs", bound.project.defs.len() as u64);
     j.u64_field("errors", st.errors);
     j.end_object();
 }
@@ -320,6 +321,7 @@ pub(crate) fn cmd_status(args: &Args) -> Result<ExitCode, Failure> {
         store.enums.iter().filter(|e| !e.name.is_empty()).count(),
         store.typedefs.len()
     );
+    let _ = writeln!(text, "defs       {} register/constant #define entries", bound.project.defs.len());
     let _ = write!(text, "records   ");
     for ((kind, prop), n) in &bound.project.counts() {
         let _ = write!(text, " {kind}.{prop} {n},");
@@ -440,11 +442,11 @@ fn record_from_args(args: &Args) -> Result<Record, Failure> {
         }
         "" => {
             return Err(usage_error(
-                "annotate: say what to annotate: func ADDR, global ADDR, line ADDR, field STRUCT OFFSET, param FUNC N, frame FUNC OFFSET, types; or --batch FILE",
+                "annotate: say what to annotate: func ADDR, global ADDR, line ADDR, field STRUCT OFFSET, param FUNC N, frame FUNC OFFSET, types, defs; or --batch FILE",
             ));
         }
         other => {
-            let known = ["func", "global", "line", "field", "param", "frame", "types"];
+            let known = ["func", "global", "line", "field", "param", "frame", "types", "defs"];
             let hint =
                 record::suggest(other, known).map(|k| format!(" (did you mean `{k}`?)")).unwrap_or_default();
             return Err(usage_error(format!("annotate: `{other}` is not something to annotate{hint}")));
@@ -471,8 +473,10 @@ fn record_from_args(args: &Args) -> Result<Record, Failure> {
 
 pub(crate) fn cmd_annotate(args: &Args) -> Result<ExitCode, Failure> {
     let dir = need_project(args)?;
-    if args.rest.first().map(String::as_str) == Some("types") {
-        return annotate_types(args, &dir);
+    match args.rest.first().map(String::as_str) {
+        Some("types") => return annotate_types(args, &dir),
+        Some("defs") => return annotate_defs(args, &dir),
+        _ => {}
     }
     // The inputs.
     let mut inputs: Vec<AnnotateInput> = Vec::new();
@@ -529,6 +533,123 @@ fn annotate_types(args: &Args, dir: &Path) -> Result<ExitCode, Failure> {
     match added.line {
         None => out(&format!("valid (dry run): would add {}\n", added.added.join(", ")))?,
         Some(line) => out(&format!("ok      types.h:{line}  added {list}\n"))?,
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `annotate FILE defs (--header PATH.h | --dir DIR) [--prefix P] [--group G] [--include-small]`:
+/// extracts `#define` integer constants and appends them to `defs.jsonl`.
+fn annotate_defs(args: &Args, dir: &Path) -> Result<ExitCode, Failure> {
+    let header = args.value("--header");
+    let headers_dir = args.value("--dir");
+    if header.is_none() == headers_dir.is_none() {
+        return Err(usage_error("annotate defs: give exactly one of --header PATH.h or --dir HEADERS_DIR"));
+    }
+    let session = bare_session(args)?;
+    let (project, _) = read_project(args, &session, dir)?;
+    let seed_env: std::collections::HashMap<String, u64> =
+        project.defs.entries().map(|e| (e.name.clone(), e.value)).collect();
+    let opts = fd_project::ImportOptions {
+        prefix: args.value("--prefix"),
+        group: args.value("--group"),
+        source: None,
+        include_small: args.has("--include-small"),
+    };
+    let extracted = match (header, headers_dir) {
+        (Some(path), None) => {
+            let p = Path::new(path);
+            if p.is_dir() {
+                fd_project::defs::extract_c_dir(p, &opts, Some(&seed_env))
+            } else {
+                fd_project::defs::extract_c_file(p, &opts, Some(&seed_env))
+            }
+        }
+        (None, Some(d)) => fd_project::defs::extract_c_dir(Path::new(d), &opts, Some(&seed_env)),
+        _ => unreachable!(),
+    }
+    .map_err(usage_error)?;
+    let imported =
+        fd_pipeline::annotate_defs(dir, &project, extracted, args.has("--dry-run")).map_err(failure)?;
+    if args.has("--json") {
+        let mut j = JsonWriter::new();
+        j.begin_object();
+        j.bool_field("dry_run", imported.dry_run);
+        j.u64_field("scanned", imported.stats.scanned_defines as u64);
+        j.u64_field("imported", imported.stats.imported as u64);
+        j.u64_field("written", imported.written as u64);
+        j.u64_field("added", imported.added as u64);
+        j.u64_field("updated", imported.updated as u64);
+        j.u64_field("unchanged", imported.unchanged as u64);
+        j.u64_field("skipped_function_like", imported.stats.skipped_function_like as u64);
+        j.u64_field("skipped_small", imported.stats.skipped_small as u64);
+        j.u64_field("skipped_prefix", imported.stats.skipped_prefix as u64);
+        j.u64_field("skipped_unevaluable", imported.stats.skipped_unevaluable as u64);
+        j.u64_field("total_defs", imported.total_defs as u64);
+        j.end_object();
+        out(&j.finish())?;
+    } else {
+        out(&format!(
+            "ok      defs.jsonl  {} written ({} added, {} updated, {} unchanged; {} scanned, {} total defs){}\n",
+            imported.written,
+            imported.added,
+            imported.updated,
+            imported.unchanged,
+            imported.stats.scanned_defines,
+            imported.total_defs,
+            if imported.dry_run { " (dry run: nothing written)" } else { "" }
+        ))?;
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `defs FILE [--name SUBSTR] [--value VAL] [--group GRP] [--json]`: queries loaded project defs.
+pub(crate) fn cmd_defs(args: &Args) -> Result<ExitCode, Failure> {
+    let dir = need_project(args)?;
+    let session = bare_session(args)?;
+    let (project, _) = read_project(args, &session, &dir)?;
+    let value = match args.value("--value") {
+        None => None,
+        Some(v) => Some(
+            parse_number(v)
+                .ok_or_else(|| usage_error(format!("defs: --value `{v}` is not a hex or decimal integer")))?,
+        ),
+    };
+    let rows = project.defs.query(args.value("--name"), value, args.value("--group"));
+    if args.has("--json") {
+        let mut j = JsonWriter::new();
+        j.begin_object();
+        j.u64_field("total", rows.len() as u64);
+        j.array_field("defs");
+        for e in &rows {
+            j.begin_object();
+            j.str_field("name", &e.name);
+            j.str_field("value", &format!("{:#x}", e.value));
+            match &e.group {
+                Some(g) => j.str_field("group", g),
+                None => j.null_field("group"),
+            }
+            match &e.source {
+                Some(s) => j.str_field("source", s),
+                None => j.null_field("source"),
+            }
+            j.end_object();
+        }
+        j.end_array();
+        j.end_object();
+        out(&j.finish())?;
+    } else {
+        let mut text = String::from("value\tname\tgroup\tsource\n");
+        for e in &rows {
+            let _ = writeln!(
+                text,
+                "{:#x}\t{}\t{}\t{}",
+                e.value,
+                e.name,
+                e.group.as_deref().unwrap_or("-"),
+                e.source.as_deref().unwrap_or("-")
+            );
+        }
+        out(&text)?;
     }
     Ok(ExitCode::SUCCESS)
 }

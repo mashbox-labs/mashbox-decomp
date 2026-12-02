@@ -140,6 +140,16 @@ pub(crate) struct Tables {
     pub exception_handlers: Vec<ExceptionHandler>,
     /// Sorted by `(start, parent, kind)`.
     pub funclets: Vec<Funclet>,
+    /// Synthesised / relocated backing bytes for mappings when the loader materialises virtual
+    /// memory (ELF `ET_REL` relocatable objects). When `None`, mappings index directly into the
+    /// raw file.
+    pub mapped: Option<Vec<u8>>,
+    /// Linux kernel module `.modinfo` `key=value` entries, in file order.
+    pub modinfo: Vec<(Name, Name)>,
+    /// PE optional-header `Subsystem` value (e.g., `1` for `IMAGE_SUBSYSTEM_NATIVE`).
+    pub pe_subsystem: Option<u16>,
+    /// True for ELF `ET_REL` relocatable objects (e.g. Linux `.ko` modules).
+    pub is_relocatable_object: bool,
     pub arena: String,
     pub warnings: Vec<LoadWarning>,
 }
@@ -173,6 +183,10 @@ impl Tables {
             guard_slots: [None; 2],
             exception_handlers: Vec::new(),
             funclets: Vec::new(),
+            mapped: None,
+            modinfo: Vec::new(),
+            pe_subsystem: None,
+            is_relocatable_object: false,
             arena: String::new(),
             warnings: Vec::new(),
         }
@@ -245,7 +259,8 @@ impl<'d> Builder<'d> {
 
     // ---- names -------------------------------------------------------------------------------
 
-    fn name_ref(&mut self, off: u64, bytes: &[u8]) -> Name {
+    /// Reference to `bytes` inside `self.data` at file offset `off`, falling back to the arena.
+    pub(crate) fn name_ref(&mut self, off: u64, bytes: &[u8]) -> Name {
         let len = bytes.len();
         if len == 0 {
             return Name::EMPTY;
@@ -298,19 +313,30 @@ impl<'d> Builder<'d> {
         self.t.name_bytes(self.data, name)
     }
 
+    /// Backing bytes for address-space reads (relocated buffer when present, else the raw file).
+    pub(crate) fn mapped_data(&self) -> &[u8] {
+        self.t.mapped.as_deref().unwrap_or(self.data)
+    }
+
     // ---- address-space reads -----------------------------------------------------------------
 
-    /// `len` file-backed bytes at `va`.
+    /// `len` file-backed bytes at `va` from the raw file.
     pub(crate) fn va_slice(&self, va: u64, len: u64) -> Option<&'d [u8]> {
         self.t.map.slice(self.data, va, len)
     }
 
+    /// `len` file-backed bytes at `va` from the mapped backing buffer (relocated buffer when
+    /// present, else the raw file).
+    pub(crate) fn mapped_slice(&self, va: u64, len: u64) -> Option<&[u8]> {
+        self.t.map.slice(self.mapped_data(), va, len)
+    }
+
     pub(crate) fn va_u32(&self, va: u64) -> Option<u32> {
-        self.t.map.u32(self.data, va)
+        self.t.map.u32(self.mapped_data(), va)
     }
 
     pub(crate) fn va_u64(&self, va: u64) -> Option<u64> {
-        self.t.map.u64(self.data, va)
+        self.t.map.u64(self.mapped_data(), va)
     }
 
     /// The pointer stored at `va` as the loaded image would see it: the rebased target when `va`

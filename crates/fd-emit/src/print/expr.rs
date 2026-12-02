@@ -614,15 +614,24 @@ impl Printer<'_> {
         match want {
             Want::F => self.float_literal(imm, bits),
             // Above 64 bits the immediate is the low limb of a non-negative value.
-            Want::S if bits > 64 => text::unsigned(self.out, imm, self.bitwise),
+            Want::S if bits > 64 => {
+                text::unsigned(self.out, imm, self.bitwise);
+                self.append_const_comment(imm);
+            }
             Want::S => {
                 let value = sext64(imm, bits);
                 let parens = value < 0 && ctx.prec >= P_UNARY;
                 self.open(parens);
                 text::signed(self.out, value);
                 self.close(parens);
+                if value >= 0 {
+                    self.append_const_comment(value as u64);
+                }
             }
-            _ => text::unsigned(self.out, imm, self.bitwise),
+            _ => {
+                text::unsigned(self.out, imm, self.bitwise);
+                self.append_const_comment(imm);
+            }
         }
     }
 

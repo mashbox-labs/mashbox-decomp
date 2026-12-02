@@ -26,7 +26,11 @@ const CAPABILITIES_KEY: &str = "io.modelcontextprotocol/clientCapabilities";
 
 const INSTRUCTIONS: &str = "fast-decomp: a decompiler session on one binary, analysed once as a whole. \
 Find functions with `functions` (name, regex, source file, class), `strings` (grep or regex, with the \
-functions using each), `xrefs`, `callers`/`callees` (to a depth) and `common_refs`; read them with \
+functions using each), `xrefs`, `callers`/`callees` (to a depth) and `common_refs`; inspect drivers and \
+hardware surfaces with `hw_scan`, `search_const` (exact value or MMIO range), `search_bytes` (masked hex \
+pattern) and `read_mem` (hex, integers, resolved `ptrs`, ascii, utf16); explore deep call trees with \
+`hot_trees` (hottest entry/worker hubs), `decompile_tree` (multi-layer heatmap + bundled C) and \
+`call_path` (shortest path to any function or import, with optional one-shot decompilation); read functions with \
 `decompile`: its text is exactly what a full export writes with the current project. Record what you \
 learn with `annotate` (names, signatures using structures declared with `types`, field names, \
 comments): it validates like the command line and every later read shows it, in the function and in \
@@ -85,7 +89,7 @@ fn tools() -> String {
             }
             out.push(']');
         }
-        let read_only = !matches!(op.name, "annotate" | "project_init");
+        let read_only = !matches!(op.name, "annotate" | "import_defs" | "project_init");
         out.push_str(&format!(
             r#"}},"annotations":{{"readOnlyHint":{read_only},"idempotentHint":{read_only}}}}}"#
         ));

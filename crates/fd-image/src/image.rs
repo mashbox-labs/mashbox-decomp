@@ -58,9 +58,18 @@ impl Image {
         Image::load(Data::Owned(bytes))
     }
 
-    fn load(data: Data) -> Result<Image, LoadError> {
+    fn load(mut data: Data) -> Result<Image, LoadError> {
+        if let Some(decompressed) = maybe_decompress_elf(data.bytes())? {
+            data = Data::Owned(decompressed);
+        }
         let t = load_tables(data.bytes())?;
         Ok(Image { data, t })
+    }
+
+    /// The backing slice indexed by [`Mapping::file_off`]: either the relocated/synthesised
+    /// buffer (ELF `ET_REL`) or the raw file bytes (zero-copy).
+    fn mapped_data(&self) -> &[u8] {
+        self.t.mapped.as_deref().unwrap_or_else(|| self.data.bytes())
     }
 
     // ---- identity --------------------------------------------------------------------------
@@ -127,32 +136,32 @@ impl Image {
     /// Reads `len` bytes at `va`. See [`Bytes`] for the possible outcomes and `docs/internals/IMAGE.md` for
     /// the exact rules at mapping boundaries.
     pub fn bytes_at(&self, va: u64, len: u64) -> Bytes<'_> {
-        self.t.map.bytes(self.data(), va, len)
+        self.t.map.bytes(self.mapped_data(), va, len)
     }
 
     /// The file-backed bytes from `va` to the end of the file-backed part of its mapping: what a
     /// decoder can consume starting at `va`, never empty. `None` when `va` is unmapped, zero-fill
     /// or past the end of a truncated file.
     pub fn bytes_from(&self, va: u64) -> Option<&[u8]> {
-        self.t.map.tail(self.data(), va)
+        self.t.map.tail(self.mapped_data(), va)
     }
 
     pub fn read_u8(&self, va: u64) -> Option<u8> {
-        self.t.map.read::<1>(self.data(), va).map(|[b]| b)
+        self.t.map.read::<1>(self.mapped_data(), va).map(|[b]| b)
     }
 
     pub fn read_u16(&self, va: u64) -> Option<u16> {
-        self.t.map.read(self.data(), va).map(u16::from_le_bytes)
+        self.t.map.read(self.mapped_data(), va).map(u16::from_le_bytes)
     }
 
     pub fn read_u32(&self, va: u64) -> Option<u32> {
-        self.t.map.u32(self.data(), va)
+        self.t.map.u32(self.mapped_data(), va)
     }
 
     /// The raw 8 bytes at `va` (zero-fill reads as 0). For a value that may be a pointer use
     /// [`Image::read_pointer`]: raw bytes of a relocated slot are not always its target.
     pub fn read_u64(&self, va: u64) -> Option<u64> {
-        self.t.map.u64(self.data(), va)
+        self.t.map.u64(self.mapped_data(), va)
     }
 
     /// The pointer stored at `va` once the image is loaded at its preferred base.
@@ -175,8 +184,9 @@ impl Image {
 
     /// The file-backed parts of the executable mappings, in address order.
     pub fn executable_ranges(&self) -> impl Iterator<Item = ExecRange<'_>> {
-        self.mappings().iter().filter(|m| m.perm.executable() && m.file_size > 0).filter_map(|m| {
-            let bytes = self.t.map.tail(self.data(), m.va)?;
+        let backing = self.mapped_data();
+        self.mappings().iter().filter(|m| m.perm.executable() && m.file_size > 0).filter_map(move |m| {
+            let bytes = self.t.map.tail(backing, m.va)?;
             Some(ExecRange { va: m.va, bytes })
         })
     }
@@ -452,6 +462,42 @@ impl Image {
     pub fn security_cookie(&self) -> Option<u64> {
         self.t.security_cookie
     }
+
+    /// PE: optional-header `Subsystem` value (`1` is `IMAGE_SUBSYSTEM_NATIVE`, a kernel driver).
+    pub fn pe_subsystem(&self) -> Option<u16> {
+        self.t.pe_subsystem
+    }
+
+    /// True when the loaded image is an ELF relocatable object (`ET_REL`, e.g. a Linux `.ko`
+    /// kernel module or `.o` object file).
+    pub fn is_relocatable_object(&self) -> bool {
+        self.t.is_relocatable_object
+    }
+
+    /// Linux kernel module `.modinfo` `key=value` entries, in file order. Empty for other images.
+    pub fn modinfo(&self) -> impl ExactSizeIterator<Item = (&str, &str)> + Clone {
+        self.t.modinfo.iter().map(|&(k, v)| (self.name(k), self.name(v)))
+    }
+
+    /// First `.modinfo` value for `key` (for example `"license"` or `"version"`).
+    pub fn modinfo_value(&self, key: &str) -> Option<&str> {
+        self.modinfo().find(|&(k, _)| k == key).map(|(_, v)| v)
+    }
+
+    /// True when the image identifies itself as a kernel driver: a Windows PE with
+    /// `IMAGE_SUBSYSTEM_NATIVE` (`1`), or an ELF `ET_REL` module carrying `.modinfo` or
+    /// `init_module`/`cleanup_module`/`.gnu.linkonce.this_module`.
+    pub fn is_kernel_driver(&self) -> bool {
+        if self.t.pe_subsystem == Some(1) {
+            return true;
+        }
+        if self.t.is_relocatable_object {
+            return !self.t.modinfo.is_empty()
+                || self.section_by_name(".gnu.linkonce.this_module").is_some()
+                || self.symbols().any(|s| matches!(s.name, "init_module" | "cleanup_module"));
+        }
+        false
+    }
 }
 
 impl std::fmt::Debug for Image {
@@ -477,6 +523,58 @@ fn load_tables(data: &[u8]) -> Result<Tables, LoadError> {
     Ok(builder.finish())
 }
 
+/// Maximum decompressed size accepted for `.ko.zst` / `.ko.xz` inputs (512 MiB).
+const MAX_DECOMPRESSED_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Transparently decompresses a `.ko.zst` or `.ko.xz` stream when the decompressed payload is an
+/// ELF file. Returns `Ok(None)` when `data` does not start with a recognised compression magic, or
+/// when decompression yields a non-ELF payload (letting `load_tables` report `Unsupported`).
+fn maybe_decompress_elf(data: &[u8]) -> Result<Option<Vec<u8>>, LoadError> {
+    let (program, args): (&str, &[&str]) = if data.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
+        ("zstd", &["-d", "-q", "-c"])
+    } else if data.starts_with(&[0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00]) {
+        ("xz", &["-d", "-q", "-c"])
+    } else {
+        return Ok(None);
+    };
+
+    use std::io::{Read, Write};
+    use std::process::{Command, Stdio};
+
+    let Ok(mut child) = Command::new(program)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return Ok(None);
+    };
+
+    let mut stdin = child.stdin.take();
+    let mut stdout = child.stdout.take();
+    let mut out = Vec::new();
+    let read_ok = std::thread::scope(|scope| {
+        let writer = scope.spawn(move || {
+            if let Some(mut s) = stdin.take() {
+                let _ = s.write_all(data);
+            }
+        });
+        let read_res = if let Some(s) = stdout.take() {
+            s.take(MAX_DECOMPRESSED_BYTES + 1).read_to_end(&mut out).is_ok()
+        } else {
+            false
+        };
+        let _ = writer.join();
+        read_res
+    });
+    let status = child.wait().ok();
+    if !read_ok || out.len() as u64 > MAX_DECOMPRESSED_BYTES {
+        return Ok(None);
+    }
+    if status.is_some_and(|s| s.success()) && out.starts_with(b"\x7fELF") { Ok(Some(out)) } else { Ok(None) }
+}
+
 fn describe_unknown(data: &[u8]) -> String {
     let known: &[(&[u8], &str)] = &[
         (b"!<arch>\n", "ar archive (static library)"),
@@ -484,6 +582,8 @@ fn describe_unknown(data: &[u8]) -> String {
         (b"\0asm", "WebAssembly module"),
         (b"PK\x03\x04", "zip archive"),
         (b"\x1f\x8b", "gzip stream"),
+        (b"\x28\xb5\x2f\xfd", "zstd stream"),
+        (b"\xfd7zXZ\0", "xz stream"),
         (b"#!", "script"),
         (b"dex\n", "Android DEX file"),
         (b"\x64\x86", "COFF object file (x86-64), not a linked image"),

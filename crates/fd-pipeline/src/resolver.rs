@@ -21,15 +21,16 @@ use std::cell::RefCell;
 
 use fd_core::{BlockEnd, FuncGraph, Va};
 use fd_discover::{FuncId, Program};
-use fd_image::Image;
-use fd_ir::{AbiDesc, RegId, RegSet};
+use fd_image::{Arch, Format, Image};
+use fd_ir::{AbiDesc, IsaDesc, RegId, RegSet};
 use fd_libdata::{ArgRuleKind, Library, Prototype, Scalar, Type, TypeId, TypeTable};
-use fd_x86::regs::{R10, R11, RAX, RCX, STATUS_FLAG_SET};
+use fd_x86::regs::{R8, R9, R10, R11, RAX, RCX, RDI, RDX, STATUS_FLAG_SET};
 use fd_x86::{CallResolver, CallSpec};
 use rustc_hash::FxHashMap;
 
 use crate::fixpoint::Assume;
 use crate::schedule::Pass;
+use crate::session::{call_sets_for, isa_for};
 use crate::worker::Callees;
 
 /// One import's call facts.
@@ -87,17 +88,36 @@ const HELPERS: &[(&str, &[RegId], &[RegId], bool)] = &[
     // MSVC's cookie check: the cookie in `rcx`, which it rotates; it fails into a noreturn report.
     ("__security_check_cookie", &[RCX], &[RCX], false),
     ("__stack_chk_fail", &[], &[], true),
+    // Linux kernel ftrace/mcount prologue hooks: preserve every argument and return register.
+    ("__fentry__", &[], &[], false),
+    ("mcount", &[], &[], false),
+    ("_mcount", &[], &[], false),
+    // Kernel panic / bugcheck helpers.
+    ("panic", &[RDI], &[], true),
+    ("fortify_panic", &[RDI], &[], true),
+    ("__fortify_panic", &[RDI], &[], true),
+    ("KeBugCheck", &[RCX], &[], true),
+    ("KeBugCheckEx", &[RCX, RDX, R8, R9], &[], true),
 ];
 
 impl ImportSpecs {
     pub fn build(image: &Image, library: Option<&'static Library>, abi: &AbiDesc) -> ImportSpecs {
         let mut out = ImportSpecs::default();
-        let (dflt_writes, dflt_clobbers) = fd_x86::call_sets(abi);
+        let arch = image.arch();
+        let (dflt_writes, dflt_clobbers) = call_sets_for(arch, abi);
         for import in image.imports() {
             let name = import.name.strip_prefix("__imp_").unwrap_or(import.name);
-            let helper = HELPERS.iter().find(|h| h.0 == name);
+            let helper_name =
+                if image.format() == Format::MachO { name.strip_prefix('_').unwrap_or(name) } else { name };
+            let helper = if arch == Arch::X86_64 {
+                HELPERS.iter().find(|h| h.0 == helper_name)
+            } else if helper_name == "__stack_chk_fail" {
+                HELPERS.iter().find(|h| h.0 == "__stack_chk_fail")
+            } else {
+                None
+            };
             let spec = if let Some(helper) = helper {
-                Some(out.helper_spec(helper, abi))
+                Some(out.helper_spec(helper, arch, abi))
             } else {
                 let lib = (!import.library.is_empty()).then_some(import.library);
                 let versioned;
@@ -122,6 +142,7 @@ impl ImportSpecs {
     fn helper_spec(
         &mut self,
         helper: &(&'static str, &[RegId], &[RegId], bool),
+        arch: Arch,
         abi: &AbiDesc,
     ) -> ImportSpec {
         let &(name, reads, clobbers, noreturn) = helper;
@@ -134,7 +155,11 @@ impl ImportSpecs {
             self.params.push(ProtoParam { loc: Loc::Reg(reg), bits: 64, class: ValueClass::Int, name: "" });
         }
         let params = (params_start, self.params.len() as u32 - params_start);
-        let mut clobbers = RegSet::from_regs(clobbers).union(STATUS_FLAG_SET);
+        let flags = match arch {
+            Arch::X86_64 => STATUS_FLAG_SET,
+            Arch::Aarch64 => fd_arm64::regs::STATUS_FLAG_SET,
+        };
+        let mut clobbers = RegSet::from_regs(clobbers).union(flags);
         if noreturn {
             clobbers = abi.call_clobbers;
         }
@@ -169,7 +194,7 @@ impl ImportSpecs {
             if let Some(id) = program.function_at(va)
                 && program.function(id).thunk_import().is_none()
             {
-                let spec = self.helper_spec(helper, abi);
+                let spec = self.helper_spec(helper, Arch::X86_64, abi);
                 self.helpers.push((id, spec));
             }
         }
@@ -393,7 +418,7 @@ impl ImportSpecs {
     ) -> Vec<(FuncId, u32)> {
         let Some(library) = library else { return Vec::new() };
         let mut out = Vec::new();
-        let dflt = fd_x86::call_sets(abi);
+        let dflt = call_sets_for(image.arch(), abi);
         let mut exports: Vec<u64> = image.exports().filter_map(|e| e.va).collect();
         exports.sort_unstable();
         for f in program.functions() {
@@ -450,6 +475,7 @@ impl ImportSpecs {
         &self,
         id: FuncId,
         summary: &Summary,
+        isa: &IsaDesc,
         abi: &AbiDesc,
     ) -> Result<(), String> {
         let proto = self.recognised(id).ok_or_else(String::new)?;
@@ -474,7 +500,7 @@ impl ImportSpecs {
             (0..16)
                 .filter(|k| mask & (1 << k) != 0)
                 .filter_map(|k| ParamShape::slot_reg(abi, k))
-                .map(|r| fd_x86::ISA.reg_name(r).to_string())
+                .map(|r| isa.reg_name(r).to_string())
                 .collect::<Vec<_>>()
                 .join(", ")
         };
@@ -542,6 +568,7 @@ enum Memo {
 /// The facts of one function's call sites.
 pub(crate) struct Resolver<'a> {
     program: &'a Program,
+    arch: Arch,
     abi: &'static AbiDesc,
     imports: &'a ImportSpecs,
     callees: Option<Callees<'a>>,
@@ -569,6 +596,7 @@ impl ResolverBuffers {
         graph: &FuncGraph,
         id: FuncId,
         program: &Program,
+        isa: &IsaDesc,
         abi: &AbiDesc,
         callees: Option<Callees<'_>>,
     ) {
@@ -580,7 +608,7 @@ impl ResolverBuffers {
         let schedule = callees.schedule;
         let component = schedule.component_of(id);
         let unit = schedule.unit_of(id);
-        let opaque = opaque_summary(&fd_x86::ISA, abi);
+        let opaque = opaque_summary(isa, abi);
         let assume = callees.rounds.map_or(Assume::Opaque, |r| r.assume(schedule, id, callees.pass));
         let published = |g: FuncId| callees.summaries[g.index()].get().filter(|s| s.known);
         let add_direct = |g: FuncId, this: &mut ResolverBuffers| {
@@ -663,13 +691,14 @@ fn ordered_reads(abi: &AbiDesc, reads: RegSet, out: &mut Vec<RegId>) {
 impl<'a> Resolver<'a> {
     pub(crate) fn new(
         program: &'a Program,
+        arch: Arch,
         abi: &'static AbiDesc,
         imports: &'a ImportSpecs,
         callees: Option<Callees<'a>>,
         component: Option<u32>,
         buffers: &'a ResolverBuffers,
     ) -> Self {
-        Resolver { program, abi, imports, callees, component, buffers }
+        Resolver { program, arch, abi, imports, callees, component, buffers }
     }
 
     fn target(&self, site: Va, target: Option<Va>, tail: bool) -> Target<'a> {
@@ -765,6 +794,18 @@ impl CallResolver for Resolver<'_> {
     }
 }
 
+impl fd_arm64::CallResolver for Resolver<'_> {
+    fn resolve(&self, site: Va, target: Option<Va>, tail: bool) -> Option<fd_arm64::CallSpec<'_>> {
+        let spec = <Self as CallResolver>::resolve(self, site, target, tail)?;
+        Some(fd_arm64::CallSpec {
+            reads: spec.reads,
+            writes: spec.writes,
+            clobbers: spec.clobbers,
+            noreturn: spec.noreturn,
+        })
+    }
+}
+
 impl TypeFacts for Resolver<'_> {
     fn call_types(&self, site: Va, target: Option<Va>) -> Option<ProtoTypes<'_>> {
         match self.target(site, target, false) {
@@ -773,7 +814,7 @@ impl TypeFacts for Resolver<'_> {
             // (likely, as everything the type stage gives), when they agree with its code.
             Target::Function(id, summary) => {
                 let at = self.imports.recognised.binary_search_by_key(&id, |r| r.0).ok()?;
-                self.imports.recognised_agrees(id, summary, self.abi).ok()?;
+                self.imports.recognised_agrees(id, summary, isa_for(self.arch), self.abi).ok()?;
                 self.imports.own_types(self.imports.recognised[at].1)
             }
             _ => None,
@@ -788,7 +829,7 @@ impl CalleeFacts for Resolver<'_> {
                 let mut proto = self.imports.proto(spec);
                 if !spec.lift {
                     // The call was lifted with the defaults.
-                    let (writes, clobbers) = fd_x86::call_sets(self.abi);
+                    let (writes, clobbers) = call_sets_for(self.arch, self.abi);
                     proto.writes = writes;
                     proto.clobbers = clobbers;
                     proto.reads =

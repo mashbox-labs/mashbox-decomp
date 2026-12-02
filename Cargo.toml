@@ -23,6 +23,7 @@ fd-data = { path = "crates/fd-data" }
 fd-classes = { path = "crates/fd-classes" }
 fd-discover = { path = "crates/fd-discover" }
 fd-x86 = { path = "crates/fd-x86" }
+fd-arm64 = { path = "crates/fd-arm64" }
 fd-opt = { path = "crates/fd-opt" }
 fd-analysis = { path = "crates/fd-analysis" }
 fd-structure = { path = "crates/fd-structure" }
@@ -30,6 +31,8 @@ fd-emit = { path = "crates/fd-emit" }
 fd-pipeline = { path = "crates/fd-pipeline", default-features = false }
 fd-names = { path = "crates/fd-names" }
 fd-project = { path = "crates/fd-project" }
+fd-diff = { path = "crates/fd-diff" }
+fd-containers = { path = "crates/fd-containers" }
 fd-testkit = { path = "crates/fd-testkit" }
 iced-x86 = { version = "=1.22.0", default-features = false, features = ["std"] }
 gimli = { version = "=0.34.0", default-features = false, features = ["read", "std"] }

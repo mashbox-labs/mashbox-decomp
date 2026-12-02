@@ -413,6 +413,13 @@ pub trait Names {
     fn class_type(&self, _class: u32) -> Option<&str> {
         None
     }
+
+    /// Optional inline comment for a non-trivial integer constant (e.g. a register or IOCTL
+    /// macro name `"NV_PMC_BOOT_0"` from a project's imported C headers). Printed as
+    /// ` /* <comment> */` right after the literal; must not contain `*/`.
+    fn constant_comment(&self, _value: u64) -> Option<&str> {
+        None
+    }
 }
 
 /// The resolver that knows nothing.

@@ -25,6 +25,8 @@ msvc-signatures = ["fd-pipeline/msvc-signatures"]
 
 [dependencies]
 fd-pipeline = { workspace = true, default-features = false }
+fd-diff.workspace = true
+fd-containers.workspace = true
 regex-lite.workspace = true
 
 [dev-dependencies]

@@ -199,6 +199,7 @@ pub struct Worker {
     builder: FuncGraphBuilder,
     graph: FuncGraph,
     lift: LiftScratch,
+    lift_arm64: fd_arm64::LiftScratch,
     func: Function,
     /// The lifted function, kept for V3 in verify mode.
     lifted: Function,
@@ -294,7 +295,7 @@ pub struct Worker {
     diagnostics: Vec<Diagnostic>,
     stats: FuncStats,
     /// Unlifted counts of the lifter scratch a panic threw away.
-    carried_unlifted: Vec<(fd_x86::Mnemonic, u32)>,
+    carried_unlifted: Vec<(String, u32)>,
     /// The last function was larger than [`LARGE_FUNCTION`]: the buffers are rebuilt before the
     /// next one.
     oversized: bool,
@@ -318,6 +319,7 @@ impl Worker {
             builder: FuncGraphBuilder::new(),
             graph: FuncGraph::new(),
             lift: LiftScratch::new(),
+            lift_arm64: fd_arm64::LiftScratch::new(),
             func: Function::new(&fd_x86::ISA),
             lifted: Function::new(&fd_x86::ISA),
             spare: Function::new(&fd_x86::ISA),
@@ -387,7 +389,12 @@ impl Worker {
     /// function the thread had processed before).
     fn rebuild(&mut self) {
         let mut carried = std::mem::take(&mut self.carried_unlifted);
-        carried.extend_from_slice(self.lift.unlifted());
+        for &(m, n) in self.lift.unlifted() {
+            carried.push((format!("{m:?}").to_lowercase(), n));
+        }
+        for &(m, n) in self.lift_arm64.unlifted() {
+            carried.push((m.name().to_string(), n));
+        }
         let virtual_args = std::mem::take(&mut self.virtual_args);
         let flow_values = std::mem::take(&mut self.flow_values);
         let user_tags = std::mem::take(&mut self.user_tags);
@@ -401,22 +408,33 @@ impl Worker {
     /// The worker's counts of unlifted instructions, to be put back with
     /// [`restore_unlifted`](Self::restore_unlifted): a function processed again was counted by
     /// its first run.
-    pub(crate) fn unlifted_counts(&self) -> Vec<(fd_x86::Mnemonic, u32)> {
+    pub(crate) fn unlifted_counts(&self) -> Vec<(String, u32)> {
         let mut counts = self.carried_unlifted.clone();
-        counts.extend_from_slice(self.lift.unlifted());
+        for &(m, n) in self.lift.unlifted() {
+            counts.push((format!("{m:?}").to_lowercase(), n));
+        }
+        for &(m, n) in self.lift_arm64.unlifted() {
+            counts.push((m.name().to_string(), n));
+        }
         counts
     }
 
-    pub(crate) fn restore_unlifted(&mut self, counts: Vec<(fd_x86::Mnemonic, u32)>) {
+    pub(crate) fn restore_unlifted(&mut self, counts: Vec<(String, u32)>) {
         self.carried_unlifted = counts;
         self.lift.clear_unlifted();
+        self.lift_arm64.clear_unlifted();
     }
 
     /// Appends the instructions that became `Unknown` since this worker was created, per
-    /// mnemonic (a mnemonic may appear twice).
-    pub fn unlifted(&self, out: &mut Vec<(fd_x86::Mnemonic, u32)>) {
-        out.extend_from_slice(&self.carried_unlifted);
-        out.extend_from_slice(self.lift.unlifted());
+    /// mnemonic name.
+    pub fn unlifted(&self, out: &mut Vec<(String, u32)>) {
+        out.extend(self.carried_unlifted.iter().cloned());
+        for &(m, n) in self.lift.unlifted() {
+            out.push((format!("{m:?}").to_lowercase(), n));
+        }
+        for &(m, n) in self.lift_arm64.unlifted() {
+            out.push((m.name().to_string(), n));
+        }
     }
 
     /// Runs `work` on function `id`, isolating panics: a panic is recorded as an internal error
@@ -573,7 +591,7 @@ impl Worker {
 
         let component = callees.and_then(|c| c.schedule.component_of(id));
         let t = fd_core::phase!("lift");
-        self.resolver.prepare(&self.graph, id, session.program(), session.abi(), callees);
+        self.resolver.prepare(&self.graph, id, session.program(), session.isa(), session.abi(), callees);
         self.lift_function(session, callees, component);
         if let Some(callees) = callees {
             self.count_exits(session, id, callees, component);
@@ -950,14 +968,23 @@ impl Worker {
         let method_entry = method_at.map(|at| flow_values.remove(at));
         self.flow_method = method_entry.map(|m| m.1);
         let flow_method = self.flow_method;
-        let resolver =
-            Resolver::new(session.program(), session.abi(), &session.imports, callees, component, &buffers);
+        let arch = session.image().arch();
+        let resolver = Resolver::new(
+            session.program(),
+            arch,
+            session.abi(),
+            &session.imports,
+            callees,
+            component,
+            &buffers,
+        );
         let facts = session.analysis_facts();
         let is_check = |va: Va| facts.is_check(va);
         let names = session.names();
         let strings = ImageStrings(&names);
         let own = session.own_proto(id).and_then(|i| session.imports.own(i)).map(|p| (p, Evidence::Likely));
-        let address = |at: Va, value: u64| data::in_image(view, value) && data::is_address(view, at, value);
+        let address =
+            |at: Va, value: u64| data::in_image(view, value) && data::is_address(arch, view, at, value);
         let class_model =
             crate::classtypes::ClassModel { index: session.class_index(), types: session.class_types() };
         let ctx = fd_analysis::Context {
@@ -967,7 +994,7 @@ impl Worker {
                 own,
                 noreturn: session.program().function(id).is_noreturn(),
                 strings: Some(&strings),
-                unknown_call: Some(fd_x86::call_sets(session.abi())),
+                unknown_call: Some(session.call_sets()),
                 written: Some(self.written),
                 verify: verify.is_some(),
                 result_demand: demand.result,
@@ -1163,6 +1190,7 @@ impl Worker {
             data,
             uses: &self.data_uses,
             class_types: session.class_types(),
+            defs: session.project().map(|b| &b.project.defs),
         };
         let classes = ClassCtx {
             index: session.class_index(),
@@ -1499,18 +1527,52 @@ impl Worker {
         };
         let resolver = Resolver::new(
             session.program(),
+            image.arch(),
             session.abi(),
             &session.imports,
             callees,
             component,
             &self.resolver,
         );
-        let options =
-            LiftOptions { all_flags: false, resolver: Some(&resolver), through_rax: &session.through_rax };
-        self.stats.lift =
-            fd_x86::lift_with(&self.graph, &code, session.abi(), &options, &mut self.func, &mut self.lift);
+        match image.arch() {
+            fd_image::Arch::X86_64 => {
+                let options = LiftOptions {
+                    all_flags: false,
+                    resolver: Some(&resolver),
+                    through_rax: &session.through_rax,
+                };
+                self.stats.lift = fd_x86::lift_with(
+                    &self.graph,
+                    &code,
+                    session.abi(),
+                    &options,
+                    &mut self.func,
+                    &mut self.lift,
+                );
+                self.diagnostics.extend(self.lift.diagnostics.iter().cloned());
+            }
+            fd_image::Arch::Aarch64 => {
+                let options = fd_arm64::LiftOptions { all_flags: false, resolver: Some(&resolver) };
+                let s = fd_arm64::lift_with(
+                    &self.graph,
+                    &code,
+                    session.abi(),
+                    &options,
+                    &mut self.func,
+                    &mut self.lift_arm64,
+                );
+                self.stats.lift = fd_x86::LiftStats {
+                    machine_insts: s.machine_insts,
+                    exact: s.exact,
+                    intrinsic: s.intrinsic,
+                    unknown: s.unknown,
+                    ir_insts: s.ir_insts,
+                    ir_blocks: s.ir_blocks,
+                };
+                self.diagnostics.extend(self.lift_arm64.diagnostics.iter().cloned());
+            }
+        }
         self.written = written_registers(&self.func);
-        self.diagnostics.extend(self.lift.diagnostics.iter().cloned());
     }
 
     /// Counts the calls and exits of the lifted function whose target has no summary for it
@@ -1669,7 +1731,7 @@ impl Worker {
     ) -> Result<(), String> {
         self.build_graph(session, id).map_err(|e| format!("discovery produced an invalid graph: {e}"))?;
         // Callees are not processed here: every call keeps the ABI's defaults.
-        self.resolver.prepare(&self.graph, id, session.program(), session.abi(), None);
+        self.resolver.prepare(&self.graph, id, session.program(), session.isa(), session.abi(), None);
         self.lift_function(session, None, None);
         let view = session.view();
         match stage {

@@ -1,0 +1,19 @@
+[package]
+name = "fd-diff"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+fd-core.workspace = true
+fd-data.workspace = true
+fd-discover.workspace = true
+fd-image.workspace = true
+fd-pipeline = { workspace = true, default-features = false }
+iced-x86 = { workspace = true, features = ["decoder"] }
+rayon.workspace = true
+rustc-hash.workspace = true

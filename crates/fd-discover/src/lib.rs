@@ -5,6 +5,7 @@
 //! The algorithms, their rules and their measured results are documented in
 //! `docs/internals/DISCOVERY.md`.
 
+mod arm64;
 mod code;
 mod ctx;
 mod data;
@@ -117,7 +118,32 @@ pub fn default_noreturn_import(name: &str, _library: Option<&str>) -> bool {
     ];
     let name = name.strip_prefix("__imp_").unwrap_or(name);
     let name = name.split('@').next().unwrap_or(name);
-    NAMES.contains(&name) || (name.starts_with("_ZSt") && name.contains("__throw_"))
+    NAMES.contains(&name)
+        || kernel_noreturn_import(name)
+        || (name.starts_with("_ZSt") && name.contains("__throw_"))
+}
+
+/// Well-known Linux and Windows kernel functions that never return.
+pub fn kernel_noreturn_import(name: &str) -> bool {
+    const KERNEL_NORETURN: &[&str] = &[
+        "panic",
+        "fortify_panic",
+        "__fortify_panic",
+        "do_exit",
+        "kthread_exit",
+        "kthread_complete_and_exit",
+        "complete_and_exit",
+        "KeBugCheck",
+        "KeBugCheckEx",
+        "ExRaiseStatus",
+        "ExRaiseAccessViolation",
+        "ExRaiseDatatypeMisalignment",
+        "RtlRaiseStatus",
+        "HalReturnToFirmware",
+    ];
+    let name = name.strip_prefix("__imp_").unwrap_or(name);
+    let name = name.split('@').next().unwrap_or(name);
+    KERNEL_NORETURN.contains(&name)
 }
 
 /// Why an image cannot be analysed at all.
@@ -160,6 +186,10 @@ pub fn discover_timed(image: &Image, options: &Options<'_>) -> Result<(Program, 
             driver.run(options);
             Ok(driver.finish())
         }
-        arch => Err(DiscoverError::UnsupportedArch(arch)),
+        Arch::Aarch64 => {
+            let mut driver = driver::Driver::<arm64::Arm64>::new(image, options);
+            driver.run(options);
+            Ok(driver.finish())
+        }
     }
 }

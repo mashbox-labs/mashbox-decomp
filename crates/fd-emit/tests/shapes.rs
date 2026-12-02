@@ -2144,3 +2144,63 @@ b3(v8:64):
     let text = support::emit_with(ir, &plain, &fd_emit::NoNames, EmitOptions::default());
     assert!(text.contains("struct Circle *v1;") || text.contains("struct Rect *v1;"), "{text}");
 }
+
+/// Imported register/constant definitions (`Names::constant_comment`) annotate non-trivial
+/// integer literals inline (`0x10200c /* NV_PMC_BOOT_0 */`), including collisions capped cleanly
+/// (`/* A | B */`) and switch cases, while remaining silent in `raw` mode and leaving AST checks
+/// unaffected.
+#[test]
+fn constant_comments_annotate_registers_and_switch_cases() {
+    struct RegNames;
+    impl Names for RegNames {
+        fn constant_comment(&self, value: u64) -> Option<&str> {
+            match value {
+                0x10200c => Some("NV_PMC_BOOT_0"),
+                0x88040 => Some("NV_PBUS_PCI_NV_0 | NV_PBUS_ID"),
+                0xc020_462a => Some("NV_ESC_RM_ALLOC"),
+                _ => None,
+            }
+        }
+    }
+    let ir = r#"func @0x1400 isa=test form=ssa {
+b0:
+  v0:64 = entryreg r1
+  v1:64 = entryreg r2
+  v2:64 = const 0x10200c
+  v3:64 = add v0, v2
+  v4:32 = load v3
+  v5:32 = const 0x88040
+  v6:32 = or v4, v5
+  v7:32 = trunc v1
+  switch v7, 0xc020462a => b1, 1 => b2, default => b3
+b1:
+  v8:32 = const 1
+  v9:32 = add v6, v8
+  jump b4(v9)
+b2:
+  v10:32 = const 2
+  v11:32 = add v6, v10
+  jump b4(v11)
+b3:
+  jump b4(v6)
+b4(v12:32):
+  v13:64 = zext v12
+  return [r0=v13]
+}"#;
+    let text = support::emit_with(ir, &Facts::default(), &RegNames, EmitOptions::default());
+    assert!(text.contains("0x10200c /* NV_PMC_BOOT_0 */"), "{text}");
+    assert!(text.contains("0x88040 /* NV_PBUS_PCI_NV_0 | NV_PBUS_ID */"), "{text}");
+    assert!(text.contains("case 0xc020462a /* NV_ESC_RM_ALLOC */:"), "{text}");
+    // Small constants without defs are never spammed.
+    assert!(text.contains("case 1:"), "{text}");
+    assert!(!text.contains("case 1 /*"), "{text}");
+
+    // Raw mode suppresses presentation comments.
+    let raw = support::emit_with(
+        ir,
+        &Facts::default(),
+        &RegNames,
+        EmitOptions { raw: true, ..EmitOptions::default() },
+    );
+    assert!(!raw.contains("NV_PMC_BOOT_0"), "{raw}");
+}

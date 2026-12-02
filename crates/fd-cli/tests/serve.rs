@@ -534,3 +534,275 @@ fn every_request_of_agents_md_runs_on_the_corpus() {
         run_agents_session(&dir, name);
     }
 }
+
+#[test]
+fn hw_navigation_ops_serve_mcp_and_cli() {
+    if !fd_testkit::cc::cc_available() {
+        eprintln!("skipped: no host cc");
+        return;
+    }
+    let dir = scratch("hw-ops");
+    let src = r#"
+#include <stdint.h>
+
+typedef uint32_t (*handler_fn)(volatile uint8_t *);
+
+static uint32_t bar_read(volatile uint8_t *mmio) {
+    uint32_t a = *(volatile uint32_t *)(mmio + 0x10200c);
+    uint32_t b = *(volatile uint32_t *)(mmio + 0x102010);
+    *(volatile uint32_t *)(mmio + 0x102020) = a ^ b ^ 0x10de;
+    return a + b;
+}
+
+static uint32_t bar_status(volatile uint8_t *mmio) {
+    return *(volatile uint32_t *)(mmio + 0x104000);
+}
+
+static uint32_t bar_reset(volatile uint8_t *mmio) {
+    *(volatile uint32_t *)(mmio + 0x104004) = 0x20c2;
+    return 0;
+}
+
+struct pci_entry {
+    uint32_t vendor;
+    uint32_t device;
+    uint32_t subvendor;
+    uint32_t subdevice;
+    uint32_t class_code;
+    uint32_t class_mask;
+    uint64_t driver_data;
+};
+
+__attribute__((used))
+const struct pci_entry device_ids[] = {
+    { 0x10de, 0x20c2, 0xffffffff, 0xffffffff, 0x030200, 0xffffff, 1 },
+    { 0x10de, 0x20b0, 0xffffffff, 0xffffffff, 0x030200, 0xffffff, 2 },
+    { 0x10de, 0x2684, 0xffffffff, 0xffffffff, 0x030000, 0xffffff, 3 },
+    { 0, 0, 0, 0, 0, 0, 0 },
+};
+
+__attribute__((used))
+const handler_fn dispatch_table[] = {
+    bar_read,
+    bar_status,
+    bar_reset,
+};
+
+__attribute__((noinline))
+uint32_t ioctl_dispatch(volatile uint8_t *mmio, uint32_t cmd) {
+    switch (cmd) {
+        case 0xc020462a: return dispatch_table[0](mmio);
+        case 0xc020462b: return dispatch_table[1](mmio);
+        case 0xc020462c: return dispatch_table[2](mmio);
+        default: return 0xbad00001;
+    }
+}
+
+int main(int argc, char **argv) {
+    volatile uint8_t *mmio = (volatile uint8_t *)argv;
+    return (int)ioctl_dispatch(mmio, (uint32_t)argc + 0xc0204629) + (int)device_ids[0].device;
+}
+"#;
+    let built = fd_testkit::cc::compile_c(src, &["-O2"]).expect("compile hw fixture");
+    let bin = dir.join("hw_prog");
+    std::fs::copy(built, &bin).expect("copy");
+
+    // 1. Test all 4 ops over `serve`
+    let mut c = Client::start(&dir, &["serve", "hw_prog", "--jobs", "2"]);
+
+    // search_const: exact + range + invalid param handling
+    let sc_exact = c.ok(r#"{"op":"search_const","value":"0x10200c"}"#);
+    let Some(Json::Array(hits)) = sc_exact.get("matches") else { panic!() };
+    assert!(!hits.is_empty(), "expected 0x10200c hit: {}", show(&sc_exact));
+    assert_eq!(str_of(&hits[0], "kind"), "mem_disp");
+    assert!(str_of(&hits[0], "disasm").contains("0x10200c"), "{}", show(&hits[0]));
+
+    let sc_range =
+        c.ok(r#"{"op":"search_const","min":"0x100000","max":"0x10ffff","kind":"mem_disp","limit":2}"#);
+    assert!(sc_range.get("total").and_then(Json::as_u64).unwrap_or(0) >= 4, "{}", show(&sc_range));
+    let next = str_of(&sc_range, "next").to_string();
+    let sc_page2 = c.ok(&format!(
+        r#"{{"op":"search_const","min":"0x100000","max":"0x10ffff","kind":"mem_disp","limit":2,"cursor":"{next}"}}"#
+    ));
+    assert_ne!(show(&sc_range), show(&sc_page2));
+
+    let sc_err = c.send(r#"{"op":"search_const","min":"0x200","max":"0x100"}"#);
+    assert_eq!(str_of(sc_err.get("error").expect("error"), "code"), "bad-param");
+
+    // search_bytes: wildcard pattern matching PCI ID 10de:20c2
+    let sb = c.ok(r#"{"op":"search_bytes","pattern":"de 10 ?? ?? c2 20"}"#);
+    let Some(Json::Array(bhits)) = sb.get("matches") else { panic!() };
+    assert!(!bhits.is_empty(), "expected PCI ID byte hit: {}", show(&sb));
+    let pci_addr = str_of(&bhits[0], "address").to_string();
+
+    let sb_err = c.send(r#"{"op":"search_bytes","pattern":"?? ??"}"#);
+    assert_eq!(str_of(sb_err.get("error").expect("error"), "code"), "bad-param");
+
+    // read_mem: hex + u32 on PCI ID table
+    let rm_hex = c.ok(&format!(r#"{{"op":"read_mem","address":"{pci_addr}","length":16,"format":"hex"}}"#));
+    assert_eq!(rm_hex.get("bytes_read").and_then(Json::as_u64), Some(16));
+    assert!(str_of(&rm_hex, "hex").starts_with("de 10 00 00 c2 20 00 00"), "{}", show(&rm_hex));
+
+    // hw_scan: locates MMIO clusters, Linux IOCTLs, PCI ID table & dispatch_table
+    let scan = c.ok(r#"{"op":"hw_scan","limit":20}"#);
+    let Some(Json::Array(mmio)) = scan.get("mmio_clusters") else { panic!() };
+    assert!(!mmio.is_empty(), "expected mmio_clusters: {}", show(&scan));
+    let Some(Json::Array(ioctls)) = scan.get("ioctl_candidates") else { panic!() };
+    assert!(ioctls.iter().any(|x| str_of(x, "kind") == "linux_ioctl"), "{}", show(&scan));
+    let Some(Json::Array(tables)) = scan.get("data_tables") else { panic!() };
+    let func_tbl = tables
+        .iter()
+        .find(|t| str_of(t, "kind") == "func_ptr_table")
+        .unwrap_or_else(|| panic!("expected func_ptr_table: {}", show(&scan)));
+    let tbl_addr = str_of(func_tbl, "address").to_string();
+
+    // read_mem(ptrs) on the discovered dispatch table
+    let rm_ptrs = c.ok(&format!(r#"{{"op":"read_mem","address":"{tbl_addr}","length":24,"format":"ptrs"}}"#));
+    let Some(Json::Array(ptrs)) = rm_ptrs.get("ptrs") else { panic!() };
+    assert_eq!(ptrs.len(), 3, "{}", show(&rm_ptrs));
+    assert!(ptrs.iter().all(|p| str_of(p, "kind") == "function"), "{}", show(&rm_ptrs));
+    c.finish();
+
+    // 2. Test MCP tool schemas + readOnlyHint: true for all 4 ops
+    let mut mcp = Client::start(&dir, &["mcp", "hw_prog", "--jobs", "2"]);
+    let list = rpc_result(&mut mcp, 1, "tools/list", "{}");
+    let Some(Json::Array(tools)) = list.get("tools") else { panic!() };
+    for op_name in ["search_const", "search_bytes", "read_mem", "hw_scan"] {
+        let tool = tools
+            .iter()
+            .find(|t| str_of(t, "name") == op_name)
+            .unwrap_or_else(|| panic!("missing MCP tool `{op_name}`"));
+        assert_eq!(
+            tool.get("annotations").and_then(|a| a.get("readOnlyHint")),
+            Some(&Json::Bool(true)),
+            "tool `{op_name}` must be readOnlyHint: true"
+        );
+    }
+    let mcp_scan = rpc_result(&mut mcp, 2, "tools/call", r#"{"name":"hw_scan","arguments":{"limit":10}}"#);
+    assert_eq!(mcp_scan.get("isError"), Some(&Json::Bool(false)));
+    assert!(mcp_scan.get("structuredContent").and_then(|s| s.get("summary")).is_some());
+    mcp.finish();
+
+    // 3. Test CLI subcommands with --json
+    let cli_sc = run(&dir, &["search-const", "hw_prog", "--value", "0x10200c", "--json"]);
+    assert!(pjson::parse(&cli_sc).expect("json").get("total").and_then(Json::as_u64).unwrap_or(0) >= 1);
+    let cli_sb = run(&dir, &["search-bytes", "hw_prog", "--pattern", "de 10 ?? ?? c2 20", "--json"]);
+    assert!(pjson::parse(&cli_sb).expect("json").get("total").and_then(Json::as_u64).unwrap_or(0) >= 1);
+    let cli_rm = run(
+        &dir,
+        &["read-mem", "hw_prog", "--address", &tbl_addr, "--length", "24", "--format", "ptrs", "--json"],
+    );
+    assert_eq!(pjson::parse(&cli_rm).expect("json").get("bytes_read").and_then(Json::as_u64), Some(24));
+    let cli_hw = run(&dir, &["hw-scan", "hw_prog", "--json"]);
+    assert!(pjson::parse(&cli_hw).expect("json").get("summary").is_some());
+}
+
+#[test]
+fn tree_exploration_ops_serve_mcp_and_cli() {
+    if !fd_testkit::cc::cc_available() {
+        eprintln!("skipped: no host cc");
+        return;
+    }
+    let dir = scratch("tree-ops");
+    let src = r#"
+#include <stdint.h>
+#include <stdio.h>
+
+__attribute__((noinline))
+uint32_t bar_commit(volatile uint8_t *bar, uint32_t val) {
+    uint32_t old = *(volatile uint32_t *)(bar + 0x10200c);
+    *(volatile uint32_t *)(bar + 0x102010) = old ^ val;
+    *(volatile uint32_t *)(bar + 0x102014) = val + 3;
+    puts("bar_commit_ok");
+    return old;
+}
+
+__attribute__((noinline))
+uint32_t stage_execute(volatile uint8_t *bar, uint32_t cmd) {
+    if (cmd == 0xc020462a) return bar_commit(bar, 0x10de);
+    if (cmd == 0xc020462b) return bar_commit(bar, 0x20c2);
+    puts("stage_execute_default");
+    return *(volatile uint32_t *)(bar + 0x104000);
+}
+
+__attribute__((noinline))
+uint32_t driver_ioctl_entry(volatile uint8_t *bar, uint32_t cmd) {
+    puts("driver_ioctl_entry");
+    return stage_execute(bar, cmd) + 1;
+}
+
+int main(int argc, char **argv) {
+    volatile uint8_t *bar = (volatile uint8_t *)argv;
+    return (int)driver_ioctl_entry(bar, (uint32_t)argc + 0xc0204629);
+}
+"#;
+    let built = fd_testkit::cc::compile_c(src, &["-O2"]).expect("compile tree fixture");
+    let bin = dir.join("tree_prog");
+    std::fs::copy(built, &bin).expect("copy");
+
+    // 1. serve: decompile_tree, hot_trees, call_path
+    let mut c = Client::start(&dir, &["serve", "tree_prog", "--jobs", "2"]);
+
+    let dt = c.ok(r#"{"op":"decompile_tree","function":"driver_ioctl_entry","depth":3,"max_functions":8}"#);
+    assert!(str_of(&dt, "tree").contains("driver_ioctl_entry"));
+    assert!(str_of(&dt, "tree").contains("bar_commit"));
+    assert!(str_of(&dt, "text").contains("bar_commit"));
+    assert!(str_of(&dt, "text").contains("stage_execute"));
+    assert!(dt.get("decompiled_count").and_then(Json::as_u64).unwrap_or(0) >= 3);
+
+    // direction="callers" from bar_commit reaches stage_execute and driver_ioctl_entry
+    let dt_up = c.ok(r#"{"op":"decompile_tree","function":"bar_commit","depth":2,"direction":"callers"}"#);
+    assert!(str_of(&dt_up, "tree").contains("stage_execute"), "{}", show(&dt_up));
+
+    let ht = c.ok(r#"{"op":"hot_trees","depth":3,"limit":10}"#);
+    let Some(Json::Array(trees)) = ht.get("trees") else { panic!() };
+    assert!(!trees.is_empty(), "{}", show(&ht));
+    assert!(trees.iter().any(|t| str_of(t, "name") == "driver_ioctl_entry" || str_of(t, "name") == "main"));
+
+    let cp = c.ok(r#"{"op":"call_path","from":"main","to":"bar_commit","decompile":true}"#);
+    assert_eq!(cp.get("found"), Some(&Json::Bool(true)), "{}", show(&cp));
+    assert_eq!(cp.get("shortest_hops").and_then(Json::as_u64), Some(3), "{}", show(&cp));
+    assert!(str_of(&cp, "text").contains("driver_ioctl_entry"));
+    assert!(str_of(&cp, "text").contains("bar_commit"));
+    c.finish();
+
+    // 2. MCP: readOnlyHint: true + tools/call
+    let mut mcp = Client::start(&dir, &["mcp", "tree_prog", "--jobs", "2"]);
+    let list = rpc_result(&mut mcp, 1, "tools/list", "{}");
+    let Some(Json::Array(tools)) = list.get("tools") else { panic!() };
+    for op_name in ["decompile_tree", "hot_trees", "call_path"] {
+        let tool = tools
+            .iter()
+            .find(|t| str_of(t, "name") == op_name)
+            .unwrap_or_else(|| panic!("missing MCP tool `{op_name}`"));
+        assert_eq!(
+            tool.get("annotations").and_then(|a| a.get("readOnlyHint")),
+            Some(&Json::Bool(true)),
+            "tool `{op_name}` must be readOnlyHint: true"
+        );
+    }
+    let mcp_dt = rpc_result(
+        &mut mcp,
+        2,
+        "tools/call",
+        r#"{"name":"decompile_tree","arguments":{"function":"driver_ioctl_entry","depth":2}}"#,
+    );
+    assert_eq!(mcp_dt.get("isError"), Some(&Json::Bool(false)));
+    mcp.finish();
+
+    // 3. CLI subcommands with --json
+    let cli_dt = run(
+        &dir,
+        &["decompile-tree", "tree_prog", "--function", "driver_ioctl_entry", "--depth", "3", "--json"],
+    );
+    assert!(
+        pjson::parse(&cli_dt).expect("json").get("decompiled_count").and_then(Json::as_u64).unwrap_or(0) >= 3
+    );
+    let cli_ht = run(&dir, &["hot-trees", "tree_prog", "--depth", "3", "--limit", "5", "--json"]);
+    assert!(pjson::parse(&cli_ht).expect("json").get("trees").is_some());
+    let cli_cp = run(
+        &dir,
+        &["call-path", "tree_prog", "--from", "main", "--to", "bar_commit", "--decompile", "--json"],
+    );
+    assert_eq!(pjson::parse(&cli_cp).expect("json").get("found"), Some(&Json::Bool(true)));
+}

@@ -1,261 +1,142 @@
-# fast-decomp
+# mashbox-decomp
 
-fast-decomp is a static decompiler for x86-64 programs, written in Rust. It turns every function
-of a PE or ELF executable into C-like pseudocode, fast enough for whole games (the 137,813
-functions of the Godot editor in 23 seconds on 6 cores), so that an AI agent or a person can
-read, search and annotate the program.
+A static decompiler and reverse-engineering toolkit written in Rust for x86-64 and AArch64 (Apple Silicon) binaries, kernel drivers, and GPU firmware containers. It turns PE, ELF, Mach-O, Linux `.ko` (including `.ko.zst` and `.ko.xz`), and Windows `.sys` images into C-like pseudocode, with a resident JSON session and a 7-tool MCP server for coding agents.
 
-**Status:** experimental. Input: x86-64 code from MSVC, gcc, clang and mingw.
+`mashbox-decomp` is a soft fork of [DimitriFourny/fast-decomp](https://github.com/DimitriFourny/fast-decomp) (MIT license), extending the core decompiler for kernel drivers, AArch64/Mach-O, hardware/MMIO navigation, multi-layer call-tree decompilation, binary diffing, GPU container inspection, and C register header ingestion while staying close to upstream for clean rebases.
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/benchmark-speed-dark.svg">
-  <img src="docs/assets/benchmark-speed-light.svg" width="860" alt="Whole-program decompile time on a logarithmic axis, fast-decomp against Ghidra 12.2. Lua: 0.18 s against 36 s. SQLite (ELF): 0.41 s against 94 s. SQLite (PE): 0.47 s against 4.2 min. OpenTTD: 6.4 s against 27 min. Godot editor: 28 s; Ghidra produced no text after 6 h 28 min.">
-</picture>
+## Quick start
 
-On the same stripped binaries it is 201 to 543 times faster than Ghidra 12.2's headless import,
-analysis and decompile-all ([Compared with Ghidra](#compared-with-ghidra)).
+Requires Rust (pinned in `rust-toolchain.toml`).
 
-## What it produces
+```sh
+git clone https://github.com/mashbox-labs/mashbox-decomp.git
+cd mashbox-decomp
+cargo build --release
+export PATH="$PWD/target/release:$PATH"
+```
 
-`sqlite3_str_append` of SQLite 3.54.1 (public domain):
+Run against any ELF, PE, Mach-O, `.ko`, or `.sys` binary:
+
+```sh
+fast-decomp info target.ko
+fast-decomp hot-trees target.ko --depth 3 --limit 10
+fast-decomp hw-scan target.ko --limit 25
+fast-decomp decompile-tree target.ko --function uvm_ioctl --depth 2
+fast-decomp decompile target.ko --function uvm_ioctl
+```
+
+Import C `#define` register headers so non-trivial offsets and IOCTL codes print inline in decompiled C:
+
+```sh
+fast-decomp project init target.ko
+fast-decomp annotate target.ko defs --header include/hw/dev_pmc.h --prefix NV_
+fast-decomp defs target.ko --value 0x10200c
+fast-decomp decompile target.ko --function nv_probe_regs
+```
 
 ```c
-SQLITE_API void sqlite3_str_append(sqlite3_str *p, const char *z, int N){
-  assert( z!=0 || N==0 );
-  assert( p->zText!=0 || p->nChar==0 || p->accError );
-  assert( N>=0 );
-  assert( p->accError==0 || p->nAlloc==0 || p->mxAlloc==0 );
-  if( p->nChar+N >= p->nAlloc ){
-    enlargeAndAppend(p,z,N);
-  }else if( N ){
-    assert( p->zText );
-    p->nChar += N;
-    memcpy(&p->zText[p->nChar-N], z, N);
+int32_t nv_probe_regs(void *a1, uint32_t a2)
+{
+    uint32_t v1;
+
+    v1 = *(uint32_u *)((uint64_t)a1 + 0x10200c /* NV_PMC_BOOT_0 */);
+    return a2 == 0xc020462a /* NV_ESC_RM_ALLOC */
+        ? (*(uint32_u *)((uint64_t)a1 + 0x188040 /* NV_PBUS_ALIAS | NV_PBUS_PCI_NV_0 */) ^ v1) | 0x10100 /* NV_IRQ_ENABLE */
+        : v1 + 1;
+}
+```
+
+## Capabilities
+
+- **Architectures and formats:** x86-64 and AArch64 (`arm64` / `arm64e` universal Mach-O, ELF64, PE32+). Loads linked executables, shared libraries, Linux relocatable kernel modules (`.ko`, `.ko.zst`, `.ko.xz` with section relocation resolution), and Windows native kernel drivers (`.sys`).
+- **Multi-layer call-tree exploration:** `hot-trees` ranks the busiest call subtrees across the whole binary (separating entry dispatchers from core hubs). `decompile-tree` walks up to 5 layers deep, scores branches by activity, and returns an ASCII heatmap plus bundled C pseudocode in one call. `call-path` finds shortest call chains from an entry point to a function or imported API and optionally decompiles every function on the path.
+- **Hardware and driver search:** `hw-scan` maps MMIO/PCI/DMA/IRQ/IOCTL/firmware API touchpoints, base+displacement register clusters, IOCTL dispatchers, and pointer/PCI-ID tables. `search-const` searches decoded instructions for exact constants or BAR address ranges. `search-bytes` runs masked IDA/Ghidra-style hex pattern scans (`48 8b ?? ?? 00`). `read-mem` inspects mapped memory as hex, integers, resolved 64-bit pointers, ASCII, or UTF-16.
+- **Binary diff and GPU/firmware containers:** `diff` compares two binaries by function name, code hash, and structural/semantic features (constants, MMIO, strings, callees) and prints per-function unified C diffs. `container` inspects and extracts CUDA fatbins/cubins/PTX, AMDGPU/HSACO and Clang offload bundles, PCI Option ROMs, and NVIDIA VBIOS BIT tables.
+- **C register header importer:** `annotate FILE defs --header` / `--dir` parses C `#define` directives (hex/octal/binary/4CC literals, integer suffixes and casts, `BIT`/`NVBIT`/`GENMASK`, line continuations, cross-header constant folding), stores them in `<binary>.fdproj/defs.jsonl`, and annotates matching constants and `switch` cases inline as `/* NAME */` (skipping `0..15` by default).
+- **Persistent projects and self-checking:** Renames, prototypes, C structs/enums (`types.h`), line comments, and register defs live in `<binary>.fdproj/` and apply to every CLI command and resident session. `selfcheck` verifies IR invariants and compares lifted IR, optimized IR, and emitted AST traces on random inputs.
+
+## 7-tool MCP server for agents
+
+`extras/mashbox-decomp-mcp/server.py` is a zero-dependency Python 3 stdio MCP server (protocol revisions `2024-11-05` through `2026-07-28`) that manages an LRU pool of up to 3 resident `fast-decomp serve` workers. The complete `tools/list` schema is 3,680 bytes (about 920 tokens) across 7 tools:
+
+| Tool | Role |
+| --- | --- |
+| `md_open` | Open or switch a binary in the 3-slot LRU worker pool; returns binary metadata and hints. |
+| `md_decompile` | Decompile one function (`depth=0`) with facts and inline register defs, or a multi-layer call tree (`depth=1..5`). |
+| `md_disasm` | Disassemble a function window by name or hex address. |
+| `md_query` | Unified read-only index: `info`, `functions`, `strings`, `xrefs`, `callers`, `callees`, `common_refs`, `globals`, `classes`, `vtables`, `class`, `defs`, `hot_trees`, `call_path`. |
+| `md_hw` | Hardware and container RE: `hw_scan`, `search_const`, `search_bytes`, `read_mem`, `inspect_container`. |
+| `md_annotate` | Persistent `.fdproj` edits: `project_init`, `import_defs`, `types`, `rename`, `sig`, `comment`, `changes_since`, `project_status`. |
+| `md_diff` | Two-binary structural/semantic diff or per-function unified C diff. |
+
+Example MCP configuration (Claude Code, Codex, Cursor, or any stdio MCP client):
+
+```json
+{
+  "mcpServers": {
+    "mashbox-decomp": {
+      "command": "/path/to/mashbox-decomp/extras/mashbox-decomp-mcp/run.sh",
+      "env": {
+        "FAST_DECOMP_BIN": "/path/to/mashbox-decomp/target/release/fast-decomp"
+      }
+    }
   }
 }
 ```
 
-fast-decomp on the stripped `gcc -O2` build (no symbols; the comment header is cut):
+An agent skill with workflow recipes for GPU/PCIe drivers, FPGA/MMIO firmware, Apple Silicon Mach-O binaries, and patch diffing is included in [`extras/skill/SKILL.md`](extras/skill/SKILL.md).
 
-<!-- run-corpus: cp "$FD_CORPUS/bin/sqlite-gcc-O2-stripped" . -->
-<!-- output-corpus: fast-decomp decompile sqlite-gcc-O2-stripped --address 0x36fd0 -->
-```c
-struct s_36fd0_0 { /* likely: the fields this function accesses */
-    uint8_t _pad_0x0[8];
-    uint64_t f0x8_64; /* pointer */
-    uint32_t f0x10_32;
-    uint8_t _pad_0x14[4];
-    uint32_t f0x18_32;
-} __attribute__((packed));
-_Static_assert(sizeof(struct s_36fd0_0) == 28, "");
+## Release benchmarks
 
-// 0x36fd0 sub_36fd0 (36 bytes)
-// likely: the result (heuristic)
-uint64_t sub_36fd0(struct s_36fd0_0 *a1, void *a2, uint64_t a3)
-{
-    uint64_t v1;
-    uint32_t v2;
+Measured with `target/release/fast-decomp` using `--jobs 8` on a 24-thread Linux x86-64 host (`bench --json`, `serve` resident session, `hw-scan`, `hot-trees`, and `selfcheck`):
 
-    v1 = a1->f0x18_32;
-    v2 = a3 + v1;
-    if (v2 >= a1->f0x10_32) {
-        return sub_36f90(a1, a2, a3) /* likely */;
-    }
-    if ((uint32_t)a3 != 0) {
-        a1->f0x18_32 = v2;
-        return memcpy(v1 + a1->f0x8_64, a2, (int64_t)(int32_t)a3);
-    }
-    return v1;
-}
-```
+| Binary | Format / ABI | Size | Functions | Full Bench | Serve Open | Warm Decompile | Peak RSS | Selfcheck |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| Linux NVIDIA UVM driver (`.ko`) | ELF64 ET_REL x86-64 | 58.9 MiB | 2,173 | 159.2 ms | 140.8 ms | 0.3 ms | 65.8 MB | PASS |
+| Linux NVIDIA frontend driver (`.ko`) | ELF64 ET_REL x86-64 | 1.7 MiB | 204 | 31.4 ms | 26.2 ms | 0.3 ms | 23.1 MB | PASS |
+| Linux Qualcomm AI driver (`.ko`) | ELF64 ET_REL x86-64 | 155.6 KiB | 226 | 23.7 ms | 18.2 ms | 0.2 ms | 20.1 MB | PASS |
+| Windows PCI bus driver (`.sys`) | PE32+ x86-64 | 462.4 KiB | 1,186 | 64.5 ms | 59.2 ms | 0.7 ms | 35.9 MB | PASS |
+| Windows null driver (`.sys`) | PE32+ x86-64 | 7.5 KiB | 12 | 8.0 ms | 6.6 ms | 0.2 ms | 20.1 MB | PASS |
+| macOS `/bin/ls` (universal) | Mach-O `arm64e` | 246.6 KiB | 134 | 14.9 ms | 16.1 ms | 0.1 ms | 18.7 MB | PASS |
+| macOS `/usr/bin/true` (universal) | Mach-O `arm64e` | 130.1 KiB | 1 | 13.2 ms | 9.9 ms | 0.3 ms | 11.6 MB | PASS |
 
-What is a guess says so (`likely`): here the result, which is wrong (the function is `void`).
-Three commands record what a reader worked out, in a project directory next to the binary:
+### Head-to-head vs upstream `fast-decomp` (`b64727a`)
 
-<!-- corpus -->
-```sh
-fast-decomp project init sqlite-gcc-O2-stripped
-fast-decomp annotate sqlite-gcc-O2-stripped types --decl "struct sqlite3_str { void *db; char *zText; uint32_t nAlloc; uint32_t mxAlloc; uint32_t nChar; uint8_t accError; uint8_t printfFlags; };"
-fast-decomp annotate sqlite-gcc-O2-stripped func 0x36fd0 --name sqlite3_str_append --sig "void sqlite3_str_append(struct sqlite3_str *p, const char *z, int32_t N)"
-```
+5-run interleaved median (`fast-decomp bench <bin> --jobs 8`, release builds on the same host, 0 verify failures):
 
-and the same command then prints:
+| Binary | Format / ABI | Functions | Upstream `b64727a` | `mashbox-decomp` | Peak RSS (up / mb) | Notes |
+| --- | --- | ---: | ---: | ---: | --- | --- |
+| Linux `/usr/bin/git` (3.9 MiB) | ELF64 x86-64 | 4,703 | 487.6 ms | 481.1 ms | 97.0 / 95.2 MB | Byte-identical C output |
+| Linux `/usr/bin/tar` (422 KiB) | ELF64 x86-64 | 767 | 60.6 ms | 58.4 ms | 46.4 / 46.4 MB | Byte-identical C output |
+| Linux `/usr/bin/ls` (139 KiB) | ELF64 x86-64 | 292 | 31.0 ms | 34.7 ms | 34.4 / 36.0 MB | Byte-identical C output (9-run median) |
+| Windows PCI driver (`.sys`, 462 KiB) | PE32+ x86-64 | 1,186 | 55.7 ms | 54.7 ms | 37.2 / 38.6 MB | Native driver support |
+| Linux NVIDIA UVM driver (`.ko`, 58.9 MiB) | ELF64 ET_REL | 2,173 | Unsupported | 153.1 ms | - / 72.1 MB | New format (`ET_REL` relocs) |
+| macOS `/bin/ls` (universal, 247 KiB) | Mach-O `arm64e` | 134 | Unsupported | 11.7 ms | - / 20.3 MB | New architecture (AArch64) |
 
-<!-- output-corpus: fast-decomp decompile sqlite-gcc-O2-stripped --address 0x36fd0 -->
-```c
-struct sqlite3_str; /* the project's type (declared in types.h); members used here: zText, nAlloc, nChar */
+### Head-to-head vs Ghidra headless (`analyzeHeadless`)
 
-// 0x36fd0 sqlite3_str_append (36 bytes)
-void sqlite3_str_append(struct sqlite3_str *p, const char *z, uint64_t N)
-{
-    uint64_t v1;
-    uint32_t v2;
+Measured on the same 16-thread Linux x86-64 host (`mashbox-decomp` cold process wall time including full decompilation of every function to C and warm best-of-5 vs Ghidra `analyzeHeadless` import + auto-analysis with `-Xmx2G`):
 
-    v1 = p->nChar;
-    v2 = N + v1;
-    if (v2 >= p->nAlloc) {
-        sub_36f90(p, z, N) /* likely */; return;
-    }
-    if ((uint32_t)N != 0) {
-        p->nChar = v2;
-        memcpy(v1 + p->zText, z, (int64_t)(int32_t)N); return;
-    }
-    return;
-}
-```
+| Binary | Format / Arch | Functions | Ghidra Headless | `mashbox-decomp` Cold / Warm | Peak RSS | Speedup (Cold / Warm) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Linux Qualcomm AI driver (`.ko`, 156 KiB) | ELF64 ET_REL x86-64 | 226 | 11,340 ms | 63 ms / 13.7 ms | 25.9 MB | 180x / 828x |
+| Linux NVIDIA frontend (`.ko`, 1.7 MiB) | ELF64 ET_REL x86-64 | 204 | 19,105 ms | 37 ms / 14.8 ms | 29.6 MB | 516x / 1,291x |
+| Windows PCI bus driver (`.sys`, 462 KiB) | PE32+ x86-64 | 1,186 | 21,140 ms | 85 ms / 45.3 ms | 47.4 MB | 249x / 467x |
+| macOS `/bin/ls` (universal, 247 KiB) | Mach-O `arm64e` | 134 | 11,679 ms | 18 ms / 13.2 ms | 22.7 MB | 649x / 885x |
 
-A declaration changes names and types, never what the text says the code computes (`N` stays
-64 bits wide because the machine code adds all of `rdx`).
-
-A C++ method of the Godot 4.3 editor (official mingw build, 133 MB, no symbols), from `serve`:
-
-<!-- output-big: echo '{"id":1,"op":"decompile","address":"0x142563820","facts":false}' | fast-decomp serve "$FD_CORPUS/big/godot-win64.exe" 2>/dev/null | python3 -c 'import json,sys; print(json.loads(sys.stdin.readline())["result"]["text"])' -->
-```c
-// 0x142563820 Control__get_combined_minimum_size (334 bytes)
-// likely: the result (heuristic)
-uint64_t Control__get_combined_minimum_size(struct Control *this)
-{
-    uint64_t v1;
-    uint128_t v2, v3;
-    uint64_t local_30;
-    uint64_t local_28;
-    uint64_t local_20;
-
-    if (*(uint64_u *)sub_145694570(&g_14581fce0) == 0) {
-        if (*(uint8_t *)sub_145694570(&g_145814ca0) == 0 && (this->f0x2d5_8 & 0x40) != 0) {
-            sub_1423902c0(&local_28, this);
-            local_20 = 0;
-            sub_1447a5c70(&local_20, "This function in this node (%s) can only be accessed from either the main thread or a thread group. Use call_deferred() instead.");
-            sub_14003cd00(&local_30, &local_20, &local_28);
-            sub_1447ddb30("get_combined_minimum_size", "scene/gui/control.cpp", 1689, "Condition \"!is_readable_from_caller_thread()\" is true. Returning: (Size2())", &local_30, 0, 0);
-            sub_140022a90(&local_30, local_30);
-            sub_140022a90(&local_20, local_20);
-            sub_140022a90(&local_28, local_28);
-            return 0;
-        }
-    }
-    if (this->f0x580_8 == 0) {
-        v1 = this->vt->vf90_get_minimum_size(this) /* likely */;
-        this->f0x580_8 = 1;
-        v2 = this->f0x5a4_64;
-        v3 = v_fcmp_olt32x4(v2, (uint128_t)v1);
-        this->f0x578_64 = (~v3 & v2) | ((uint128_t)v1 & v3);
-    }
-    return this->f0x578_64;
-}
-```
-
-The name comes from the program's own error-reporting strings, the class from its RTTI and
-vtables; `this`, the fields and the virtual call are typed from the whole program.
-
-## Why use it
-
-- **It does not state what the code does not do.** Every fact is *proven* from the machine code
-  (under [nine stated premises](docs/guide/validity.md)), *likely* (a heuristic, marked as such)
-  or *asserted* by your project; likely and asserted facts change names and types only. What is
-  not understood is printed as an unknown (`__unknown("unlifted fld", ...)`,
-  `__indirect_jump(...)`, `__clobbered_rdx`), not dropped or guessed.
-- **It is checked.** The lifter is compared with the real CPU on 1,560 instruction codes; every
-  function's IR and printed statement tree are run against each other in an interpreter;
-  `fast-decomp selfcheck` does this for all 862,105 functions of the 29 corpus binaries without a
-  failure ([STATUS.md](docs/STATUS.md#validity)). Random testing finds differences; it proves
-  nothing ([what the checks can show](docs/guide/validity.md)).
-- **It is fast.** The whole pipeline, every function's text (`bench --jobs 6`, 6-core VM):
-
-  | Binary | Functions | Time | Peak memory |
-  | --- | ---: | ---: | ---: |
-  | SQLite 3.54.1 (gcc -O2, ELF) | 1,646 | 0.37 s | 90 MB |
-  | OpenTTD 14.1 (MSVC, PE) | 112,898 | 3.9 s | 411 MB |
-  | node 24.22 (ELF, C++) | 104,144 | 14.8 s | 1,175 MB |
-  | Godot 4.3 editor (mingw, PE, C++) | 137,813 | 22.6 s | 1,123 MB |
-
-  The output is byte-identical for any number of threads.
-- **It is built for agents.** Names, prototypes, C types and comments go into a *project*, a
-  directory of plain text next to the binary, with an `AGENTS.md` written for that binary.
-  `fast-decomp serve` analyses the program once and answers JSON requests from memory (Godot:
-  23 s to start, then a median of 1.1 ms per function); `fast-decomp mcp` offers the same as
-  Model Context Protocol tools.
-- **It recovers C++.** Classes, methods, `this` and virtual calls from RTTI and vtables; names
-  from the program's own strings; statically linked MSVC runtime functions by their code; groups
-  of functions that share a structure.
-
-## Quick start
-
-Requirements: Rust 1.100 (selected by `rust-toolchain.toml`) and a C compiler for the example;
-tested on Linux x86-64. Clone `https://github.com/DimitriFourny/fast-decomp`, then:
+Upstream corpus benchmarks (including SQLite, OpenTTD, Node.js, Godot, and Ghidra 12.2 comparisons) are documented in [`docs/BENCHMARK.md`](docs/BENCHMARK.md). Reproduce driver/fixture timings locally with [`extras/bench/bench_vs_ghidra.py`](extras/bench/bench_vs_ghidra.py):
 
 ```sh
-cargo build --release                       # about a minute on 6 cores
-export PATH=$PWD/target/release:$PATH
-cc -O2 -o demo crates/fd-cli/tests/project_fixture.c    # a small program to try it on
-
-fast-decomp functions demo --name list      # address, size, instructions, name, flags
-fast-decomp decompile demo --function list_sum           # one function, C, to standard output
-fast-decomp export demo --out demo-decomp   # every function in its own file, plus index files
-fast-decomp project init demo               # demo.fdproj/, with an AGENTS.md for this binary
-fast-decomp annotate demo types --decl "struct node { int32_t key; int32_t flags; struct node *next; };"
-fast-decomp annotate demo func 0x12c0 --name sum_keys --sig "int32_t sum_keys(struct node *list)"
-fast-decomp decompile demo --function sum_keys           # the names and the type, everywhere
-echo '{"id":1,"op":"callers","function":"sum_keys"}' | fast-decomp serve demo
+FAST_DECOMP_BIN=./target/release/fast-decomp python3 extras/bench/bench_vs_ghidra.py --fixtures-dir /path/to/fixtures
 ```
-
-`0x12c0` is the address `functions` printed for `list_sum` here; use the one your build prints.
-[Getting started](docs/guide/getting-started.md) explains each step;
-[working with an agent](docs/guide/agents.md) shows a session, an MCP configuration and a loop.
-
-## Compared with Ghidra
-
-Ghidra 12.2 headless at its defaults (import, analysis, decompile-all) against `export`, same
-stripped files, 6 cores and 11 GB:
-
-| | Ghidra | fast-decomp |
-| --- | --- | --- |
-| SQLite (gcc -O2, ELF) | 94 s, 1.9 GB | 0.41 s, 97 MB |
-| OpenTTD 14.1 (MSVC) | 27 min, 5.4 GB | 6.4 s, 1.0 GB |
-| Godot 4.3 editor | no text after 6.5 h | 28 s, 2.5 GB |
-
-Measured on 2026-11-24 (fast-decomp at commit `6ce5878`); Ghidra ran under an 8 GB cap, with one
-decompiler thread on OpenTTD. Method, caveats and every other measure:
-[BENCHMARK.md](docs/BENCHMARK.md).
-
-- **Reviews.** Independent model reviewers were given the source, both texts under neutral
-  labels and the machine code. On 60 C++ functions of three MSVC games they preferred
-  fast-decomp's text in 47 and Ghidra's in 8, and found wrong statements in 6 of fast-decomp's
-  texts and 39 of Ghidra's (mostly dropped call arguments); on 30 further functions, 16 against
-  10 ([details and limits](docs/MSVC-GROUND-TRUTH.md#8-independent-reviews-of-c-functions-and-what-changed-after-section-7)).
-  On C built by gcc: [BENCHMARK.md](docs/BENCHMARK.md#independent-reviews).
-- **Where Ghidra is ahead.** Shorter text; `void` functions recognised more often; library
-  functions named for more toolsets; exception handlers shown in their function; x87 and
-  AVX-512; dozens of architectures; a GUI and a debugger.
-
-## Limits
-
-- x86-64 only. x87, MMX and AVX-512 instructions are explicit `__unknown(...)` effects.
-- Pseudocode, not source that recompiles.
-- C++ exception handlers are separate functions, not `try`/`catch` in their parent.
-- The class behind a virtual call is known for about a quarter of the call sites of a large
-  engine; classes without virtual methods are only grouped by the structure they share.
-- Library code is named only for the runtime builds there are signatures for (four MSVC
-  toolset versions); `fast-decomp libsig build` makes more from any program that has a PDB.
-- Heavily optimised code keeps `goto`s.
-- Heuristics are marked `likely` and can be wrong; on C++ built with MSVC, reviewers still found
-  wrong statements in about one text in ten, mostly about call arguments.
 
 ## Documentation
 
-[docs/README.md](docs/README.md) is the index: the guide ([getting started](docs/guide/getting-started.md),
-[reading the output](docs/guide/reading-output.md), [projects](docs/guide/projects.md),
-[agents](docs/guide/agents.md), [validity](docs/guide/validity.md),
-[troubleshooting](docs/guide/troubleshooting.md)), the reference ([commands](docs/reference/CLI.md),
-[session protocol](docs/reference/SERVE.md), [project format](docs/reference/PROJECT.md)), and for
-contributors the [architecture](docs/ARCHITECTURE.md), [the test corpus](docs/CONTRIBUTING.md),
-[status](docs/STATUS.md) and the internals of each stage.
+- [`docs/README.md`](docs/README.md): full index of guides, CLI/protocol references, and compiler/pipeline internals.
+- [`docs/reference/CLI.md`](docs/reference/CLI.md), [`docs/reference/SERVE.md`](docs/reference/SERVE.md), [`docs/reference/PROJECT.md`](docs/reference/PROJECT.md): command line, resident JSON protocol, and `.fdproj` project format.
+- [`AGENTS.md`](AGENTS.md): build, test, MCP wiring, and contribution guide for coding agents.
+- [`extras/skill/SKILL.md`](extras/skill/SKILL.md): compact 4-step reverse-engineering workflow for agents.
 
-fast-decomp continues [open-decomp](https://github.com/DimitriFourny/open-decomp) (TypeScript),
-which still has what this one lacks: AArch64 Mach-O, a Python-like dialect, Objective-C and Swift
-metadata.
+## Upstream and license
 
-## License
-
-[MIT](LICENSE). Dependencies and the library data derived from system headers and runtimes keep
-their own terms: [third-party notices](docs/THIRD-PARTY-NOTICES.md).
+Based on [DimitriFourny/fast-decomp](https://github.com/DimitriFourny/fast-decomp) by Dimitri Fourny and fast-decomp contributors. Licensed under the [MIT License](LICENSE). Third-party dependencies and library data keep their own notices in [`docs/THIRD-PARTY-NOTICES.md`](docs/THIRD-PARTY-NOTICES.md).

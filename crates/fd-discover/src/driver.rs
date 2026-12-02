@@ -320,6 +320,9 @@ impl<'a, I: Isa> Driver<'a, I> {
             }
         }
         for export in image.exports() {
+            if export.kind == fd_image::SymbolKind::Object {
+                continue;
+            }
             if let Some(rva) = export.va.and_then(|va| code(self, va)) {
                 self.add_function(rva, Source::Export, Evidence::Strong);
             }

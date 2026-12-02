@@ -5,7 +5,7 @@ use fd_analysis::Context;
 use fd_analysis::stack::{CanaryFacts, CanarySource, EscapeRule, StackContext};
 use fd_core::Va;
 use fd_discover::Program;
-use fd_image::{Abi, Image};
+use fd_image::{Abi, Arch, Format, Image};
 use iced_x86::{Code, Decoder, DecoderOptions, Register};
 
 /// Functions a failed stack-protector check calls (gcc, clang, mingw: `__stack_chk_fail`; MSVC:
@@ -26,15 +26,26 @@ pub(crate) struct AnalysisFacts {
 impl AnalysisFacts {
     pub(crate) fn new(image: &Image, program: &Program) -> AnalysisFacts {
         let mut sources = Vec::new();
-        // System V: the canary is `fs:0x28` (the thread control block's `stack_guard`).
+        let is_macho = image.format() == Format::MachO;
+        fn strip_c(name: &str, macho: bool) -> &str {
+            if macho { name.strip_prefix('_').unwrap_or(name) } else { name }
+        }
+        // System V x86-64: `fs:0x28`; Linux AArch64: `tpidr_el0 + 0x28`.
         if image.abi() == Abi::SysV {
-            sources.push(CanarySource::Tls { base: fd_x86::regs::FS_BASE, offset: 0x28 });
+            match image.arch() {
+                Arch::X86_64 => {
+                    sources.push(CanarySource::Tls { base: fd_x86::regs::FS_BASE, offset: 0x28 });
+                }
+                Arch::Aarch64 => {
+                    sources.push(CanarySource::Tls { base: fd_arm64::regs::TPIDR_EL0, offset: 0x28 });
+                }
+            }
         }
         if let Some(cookie) = image.security_cookie() {
             sources.push(CanarySource::Global(cookie));
         }
         for symbol in image.symbols() {
-            let source = match symbol.name {
+            let source = match strip_c(symbol.name, is_macho) {
                 "__security_cookie" | "__stack_chk_guard" => CanarySource::Global(symbol.va),
                 ".refptr.__stack_chk_guard" => CanarySource::Indirect(symbol.va),
                 _ => continue,
@@ -43,15 +54,24 @@ impl AnalysisFacts {
                 sources.push(source);
             }
         }
+        // On Darwin (and some ELF PIC builds), `__stack_chk_guard` is an imported GOT slot.
+        for import in image.imports() {
+            if strip_c(import.name, is_macho) == "__stack_chk_guard" && import.slot != 0 {
+                let source = CanarySource::Indirect(import.slot);
+                if !sources.contains(&source) {
+                    sources.push(source);
+                }
+            }
+        }
         let mut checks: Vec<Va> = image
             .import_stubs()
-            .filter(|(_, import)| CHECK_FUNCTIONS.contains(&import.name))
+            .filter(|(_, import)| CHECK_FUNCTIONS.contains(&strip_c(import.name, is_macho)))
             .map(|(stub, _)| Va(stub))
             .collect();
         for function in program.functions() {
             let thunk = function.thunk_import().and_then(|index| image.import_by_index(index));
-            if function.name().is_some_and(|name| CHECK_FUNCTIONS.contains(&name))
-                || thunk.is_some_and(|import| CHECK_FUNCTIONS.contains(&import.name))
+            if function.name().is_some_and(|name| CHECK_FUNCTIONS.contains(&strip_c(name, is_macho)))
+                || thunk.is_some_and(|import| CHECK_FUNCTIONS.contains(&strip_c(import.name, is_macho)))
             {
                 checks.push(function.entry());
             }
@@ -59,7 +79,9 @@ impl AnalysisFacts {
         let mut cookie_checks = Vec::new();
         // A statically linked `__security_check_cookie` has no name. MSVC's (gs_support, amd64)
         // starts by comparing its argument with the cookie: `cmp rcx, [__security_cookie]`.
-        if let Some(cookie) = image.security_cookie() {
+        if image.arch() == Arch::X86_64
+            && let Some(cookie) = image.security_cookie()
+        {
             for function in program.functions() {
                 let entry = function.entry();
                 let Some(bytes) = image.bytes_from(entry.0) else { continue };

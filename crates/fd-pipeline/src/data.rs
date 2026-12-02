@@ -76,7 +76,10 @@ pub(crate) fn in_image(view: &View<'_>, value: u64) -> bool {
 /// operand that is `value` (`lea`) or a pointer slot holding it (a load the simplifier folded);
 /// an immediate or displacement equal to `value` where absolute addresses are addresses (an
 /// image without relocations, or a relocation inside the instruction).
-pub(crate) fn is_address(view: &View<'_>, at: Va, value: u64) -> bool {
+pub(crate) fn is_address(arch: fd_image::Arch, view: &View<'_>, at: Va, value: u64) -> bool {
+    if arch == fd_image::Arch::Aarch64 {
+        return is_address_arm64(view, at, value);
+    }
     let bytes = view.bytes_from(at.0);
     if bytes.is_empty() {
         return false;
@@ -101,14 +104,99 @@ pub(crate) fn is_address(view: &View<'_>, at: Va, value: u64) -> bool {
     })
 }
 
+/// Checks whether the AArch64 instruction at `at` materialises `value` (`adr`, `adrp`, `ldr`
+/// literal, `adrp + add`, or `adrp + ldr` of a pointer slot).
+fn is_address_arm64(view: &View<'_>, at: Va, value: u64) -> bool {
+    let bytes = view.bytes_from(at.0);
+    if bytes.len() < 4 {
+        return false;
+    }
+    let raw = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let ins = fd_arm64::decode(raw, at.0);
+    let matches_addr = |addr: u64| addr == value || view.word(addr) == Some(Word::Slot(value));
+    let find_adrp = |reg: u8| -> Option<u64> {
+        for back in 1..=12u64 {
+            let prev_va = at.0.checked_sub(back * 4)?;
+            let pb = view.bytes_from(prev_va);
+            if pb.len() < 4 {
+                break;
+            }
+            let pr = u32::from_le_bytes([pb[0], pb[1], pb[2], pb[3]]);
+            match fd_arm64::decode(pr, prev_va).op {
+                fd_arm64::Op::Adrp { rd, target } if rd == reg => return Some(target),
+                fd_arm64::Op::Adr { rd, target } if rd == reg => return Some(target),
+                _ => {}
+            }
+        }
+        None
+    };
+    match ins.op {
+        fd_arm64::Op::Adr { target, .. }
+        | fd_arm64::Op::Adrp { target, .. }
+        | fd_arm64::Op::LdrLit { target, .. }
+        | fd_arm64::Op::LdrLitFp { target, .. } => matches_addr(target),
+        fd_arm64::Op::AddImm { width: fd_arm64::Width::W64, sub, set_flags: false, rn, imm, .. }
+            if rn < 31 =>
+        {
+            if let Some(base) = find_adrp(rn) {
+                let addr = if sub { base.wrapping_sub(imm) } else { base.wrapping_add(imm) };
+                if matches_addr(addr) {
+                    return true;
+                }
+            }
+            // Fallback: page-offset add where `imm` equals the low 12 bits of `value`.
+            !sub && imm < 4096 && (value & 0xfff) == imm
+        }
+        fd_arm64::Op::Ldr { rn, mode: fd_arm64::AddrMode::Offset(off), .. }
+        | fd_arm64::Op::Str { rn, mode: fd_arm64::AddrMode::Offset(off), .. }
+        | fd_arm64::Op::LdrFp { rn, mode: fd_arm64::AddrMode::Offset(off), .. }
+        | fd_arm64::Op::StrFp { rn, mode: fd_arm64::AddrMode::Offset(off), .. }
+            if rn < 31 =>
+        {
+            if let Some(base) = find_adrp(rn) {
+                let addr = base.wrapping_add(off as u64);
+                if matches_addr(addr) {
+                    return true;
+                }
+            }
+            off >= 0 && (off as u64) < 4096 && (value & 0xfff) == (off as u64)
+        }
+        _ => false,
+    }
+}
+
 /// The addresses `value` would be made from by the instruction at `at` (`fd_data::scan`): `value`
 /// minus the instruction's displacement, minus its immediate (0 for none). A constant the
 /// simplifier folded from a register holding an address and the displacement of the access
 /// (`[r13 + rax*8 + 8]` after `lea r13, [table]`) is `table + 8`.
-pub(crate) fn derived_bases(view: &View<'_>, at: Va, value: u64) -> [u64; 2] {
+pub(crate) fn derived_bases(arch: fd_image::Arch, view: &View<'_>, at: Va, value: u64) -> [u64; 2] {
     let bytes = view.bytes_from(at.0);
     if bytes.is_empty() {
         return [0; 2];
+    }
+    if arch == fd_image::Arch::Aarch64 {
+        if bytes.len() < 4 {
+            return [0; 2];
+        }
+        let raw = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        let mut bases = [0; 2];
+        match fd_arm64::decode(raw, at.0).op {
+            fd_arm64::Op::Ldr { mode: fd_arm64::AddrMode::Offset(off), .. }
+            | fd_arm64::Op::Str { mode: fd_arm64::AddrMode::Offset(off), .. }
+            | fd_arm64::Op::Ldp { mode: fd_arm64::AddrMode::Offset(off), .. }
+            | fd_arm64::Op::Stp { mode: fd_arm64::AddrMode::Offset(off), .. }
+            | fd_arm64::Op::LdrFp { mode: fd_arm64::AddrMode::Offset(off), .. }
+            | fd_arm64::Op::StrFp { mode: fd_arm64::AddrMode::Offset(off), .. }
+                if off != 0 =>
+            {
+                bases[0] = value.wrapping_sub(off as u64);
+            }
+            fd_arm64::Op::AddImm { sub: false, imm, .. } if imm != 0 => {
+                bases[1] = value.wrapping_sub(imm);
+            }
+            _ => {}
+        }
+        return bases;
     }
     let mut decoder = Decoder::with_ip(64, &bytes[..bytes.len().min(15)], at.0, DecoderOptions::NONE);
     let ins = decoder.decode();
@@ -137,11 +225,12 @@ pub(crate) fn derived_bases(view: &View<'_>, at: Va, value: u64) -> [u64; 2] {
 
 /// Fills `out` with the uses of the working function.
 pub(crate) fn scan(func: &fd_ir::Function, view: &View<'_>, out: &mut Vec<Use>) {
+    let arch = if func.isa().name == "aarch64" { fd_image::Arch::Aarch64 } else { fd_image::Arch::X86_64 };
     fd_data::scan_function(
         func,
         &|c| in_image(view, c),
-        &|at, c| is_address(view, at, c),
-        &|at, c| derived_bases(view, at, c),
+        &|at, c| is_address(arch, view, at, c),
+        &|at, c| derived_bases(arch, view, at, c),
         out,
     );
 }

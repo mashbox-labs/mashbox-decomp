@@ -16,6 +16,7 @@ mod demand;
 mod describe;
 mod facts;
 mod fixpoint;
+pub mod hw;
 mod invalidate;
 mod json;
 pub mod libsig;
@@ -33,6 +34,7 @@ mod strnames;
 mod structgroups;
 mod sys;
 mod text;
+pub mod tree;
 mod typedecl;
 mod vcalls;
 mod worker;
@@ -41,8 +43,8 @@ mod worker;
 mod tests;
 
 pub use annotate::{
-    AnnotateInput, AnnotateResult, Annotated, TypesAdded, annotate, annotate_types, input_line, normalized,
-    read_project,
+    AnnotateInput, AnnotateResult, Annotated, DefsImported, TypesAdded, annotate, annotate_defs,
+    annotate_types, input_line, normalized, read_project,
 };
 pub use classdecl::ClassLayoutStats;
 pub use classes::{

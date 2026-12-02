@@ -54,6 +54,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "fd-arm64"
+version = "0.1.0"
+dependencies = [
+ "fd-core",
+ "fd-ir",
+]
+
+[[package]]
 name = "fd-classes"
 version = "0.1.0"
 dependencies = [
@@ -72,10 +80,16 @@ dependencies = [
 name = "fd-cli"
 version = "0.1.0"
 dependencies = [
+ "fd-containers",
+ "fd-diff",
  "fd-pipeline",
  "fd-testkit",
  "regex-lite",
 ]
+
+[[package]]
+name = "fd-containers"
+version = "0.1.0"
 
 [[package]]
 name = "fd-core"
@@ -93,9 +107,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "fd-diff"
+version = "0.1.0"
+dependencies = [
+ "fd-core",
+ "fd-data",
+ "fd-discover",
+ "fd-image",
+ "fd-pipeline",
+ "iced-x86",
+ "rayon",
+ "rustc-hash",
+]
+
+[[package]]
 name = "fd-discover"
 version = "0.1.0"
 dependencies = [
+ "fd-arm64",
  "fd-core",
  "fd-image",
  "fd-ir",
@@ -186,6 +215,7 @@ name = "fd-pipeline"
 version = "0.1.0"
 dependencies = [
  "fd-analysis",
+ "fd-arm64",
  "fd-classes",
  "fd-core",
  "fd-data",

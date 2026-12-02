@@ -239,7 +239,7 @@ pub(crate) fn save_shaped(func: &Function, abi: &AbiDesc, scan: &Scan, slot: u32
     for access in scan.slot_accesses(slot).filter(|a| a.store) {
         let value = func.inst(func.args(access.inst)[1]);
         if value.op != Op::EntryReg
-            || !abi.callee_saved.contains(value.reg())
+            || (!abi.callee_saved.contains(value.reg()) && abi.link != Some(value.reg()))
             || reg.is_some_and(|r| r != value.reg())
         {
             return None;
