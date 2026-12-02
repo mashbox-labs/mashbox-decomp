@@ -189,6 +189,10 @@ def run_tests() -> None:
             disc = client.rpc("server/discover", {"_meta": modern_meta})
             assert disc["result"]["resultType"] == "complete"
             assert "2026-07-28" in disc["result"]["supportedVersions"]
+            assert isinstance(disc["result"].get("ttlMs"), int) and disc["result"]["ttlMs"] > 0
+            assert disc["result"].get("cacheScope") in ("public", "private")
+            assert "_meta" not in disc["result"]
+            assert "protocolVersion" not in disc["result"] and "serverInfo" not in disc["result"]
             bad_ver = client.rpc(
                 "tools/list",
                 {"_meta": {"io.modelcontextprotocol/protocolVersion": "1999-01-01", "io.modelcontextprotocol/clientCapabilities": {}}},

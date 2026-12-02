@@ -69,7 +69,43 @@ int32_t nv_probe_regs(void *a1, uint32_t a2)
 | `md_annotate` | Persistent `.fdproj` edits: `project_init`, `import_defs`, `types`, `rename`, `sig`, `comment`, `changes_since`, `project_status`. |
 | `md_diff` | Two-binary structural/semantic diff or per-function unified C diff. |
 
-Example MCP configuration (Claude Code, Codex, Cursor, or any stdio MCP client):
+### Install the MCP server
+
+Run one of the commands below from the cloned `mashbox-decomp` directory after `cargo build --release`:
+
+**Claude Code**
+
+```sh
+claude mcp add --scope user mashbox-decomp \
+  -e FAST_DECOMP_BIN="$PWD/target/release/fast-decomp" \
+  -- "$PWD/extras/mashbox-decomp-mcp/run.sh"
+```
+
+**OpenAI Codex**
+
+```sh
+codex mcp add mashbox-decomp \
+  --env FAST_DECOMP_BIN="$PWD/target/release/fast-decomp" \
+  -- "$PWD/extras/mashbox-decomp-mcp/run.sh"
+```
+
+**Antigravity** (adds `mashbox-decomp` to `~/.gemini/config/mcp_config.json` without overwriting existing servers)
+
+```sh
+python3 -c '
+import json, os, pathlib
+p = pathlib.Path.home() / ".gemini/config/mcp_config.json"
+p.parent.mkdir(parents=True, exist_ok=True)
+cfg = json.loads(p.read_text()) if p.exists() else {}
+cfg.setdefault("mcpServers", {})["mashbox-decomp"] = {
+    "command": os.path.abspath("extras/mashbox-decomp-mcp/run.sh"),
+    "env": {"FAST_DECOMP_BIN": os.path.abspath("target/release/fast-decomp")},
+}
+p.write_text(json.dumps(cfg, indent=2) + "\n")
+'
+```
+
+**Other stdio MCP clients** (Cursor, Windsurf, etc.):
 
 ```json
 {

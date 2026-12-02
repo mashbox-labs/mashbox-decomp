@@ -234,6 +234,8 @@ def _find_binary() -> str:
         *env_candidates,
         str(here / "mashbox-decomp"),
         str(here / "fast-decomp"),
+        str(here.parent.parent / "target" / "release" / "mashbox-decomp"),
+        str(here.parent.parent / "target" / "release" / "fast-decomp"),
         str(Path.home() / ".local" / "bin" / "mashbox-decomp"),
         str(Path.home() / ".local" / "bin" / "fast-decomp"),
         shutil.which("mashbox-decomp") or "",
@@ -1230,13 +1232,19 @@ def main() -> int:
                 continue
 
             if method == "server/discover":
+                # MCP 2026-07-28 DiscoverResult (rmcp-compliant):
+                # Include `ttlMs` and `cacheScope` (required by Rust rmcp's DiscoverResult),
+                # and omit `_meta` so untagged ServerResult deserialization never confuses
+                # DiscoverResult with CallToolResult.
                 res: dict[str, Any] = {
                     "resultType": "complete",
                     "supportedVersions": list(ALL_PROTOCOLS),
-                    "capabilities": {"tools": {}},
+                    "capabilities": {"tools": {"listChanged": False}},
                     "instructions": INSTRUCTIONS,
+                    "ttlMs": 3600000,
+                    "cacheScope": "public",
                 }
-                _write_msg({"jsonrpc": "2.0", "id": msg_id, "result": _wrap_modern(res, modern)})
+                _write_msg({"jsonrpc": "2.0", "id": msg_id, "result": res})
                 continue
 
             if method == "ping":
