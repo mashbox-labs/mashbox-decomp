@@ -1061,6 +1061,16 @@ impl Session {
         })
     }
 
+    /// Lifts function `id` to `stage` inside `worker` and returns the borrowed IR function.
+    pub fn lift_ir<'w>(
+        &self,
+        id: FuncId,
+        stage: IrStage,
+        worker: &'w mut Worker,
+    ) -> Result<&'w fd_ir::Function, String> {
+        worker.lift_ir(self, id, stage)
+    }
+
     /// Appends the IR of function `id` at `stage` to `out`.
     pub fn ir_text(
         &self,

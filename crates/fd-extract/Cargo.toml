@@ -1,0 +1,26 @@
+[package]
+name = "fd-extract"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Oracle-verified standalone compilable C extraction for fast-decomp"
+
+[lints]
+workspace = true
+
+[dependencies]
+fd-core.workspace = true
+fd-data.workspace = true
+fd-discover.workspace = true
+fd-emit.workspace = true
+fd-image.workspace = true
+fd-ir.workspace = true
+fd-libdata.workspace = true
+fd-pipeline.workspace = true
+fd-project.workspace = true
+fd-structure.workspace = true
+rustc-hash.workspace = true
+
+[dev-dependencies]
+fd-testkit.workspace = true

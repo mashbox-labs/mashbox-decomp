@@ -203,7 +203,16 @@ def run_tests() -> None:
             tl = client.rpc("tools/list", {})
             tools = tl["result"]["tools"]
             names = [t["name"] for t in tools]
-            assert names == ["md_open", "md_decompile", "md_disasm", "md_query", "md_hw", "md_annotate", "md_diff"], names
+            assert names == [
+                "md_open",
+                "md_decompile",
+                "md_disasm",
+                "md_query",
+                "md_hw",
+                "md_annotate",
+                "md_diff",
+                "md_analyze",
+            ], names
             schema_json = json.dumps({"tools": tools}, separators=(",", ":"))
             schema_bytes = len(schema_json.encode("utf-8"))
             est_tokens = math.ceil(schema_bytes / 4)
@@ -347,11 +356,55 @@ def run_tests() -> None:
             func_diff = client.call_tool("md_diff", {"path_a": str(bin_v1), "path_b": str(bin_v2), "function": "nv_probe_regs"})
             assert "@@" in func_diff and ("0x10100" in func_diff or "0x20200" in func_diff), func_diff
 
-            # 9. LRU eviction (max_workers=2): opening bin_v3 evicts oldest worker cleanly
+            # 9. New unified agent features: surface, cross_refs, load_pack, field, md_analyze (deobf/slice/trace)
+            surf = json.loads(client.call_tool("md_query", {"action": "surface", "path": str(bin_v1)}))
+            assert "counts" in surf and "entries" in surf, surf
+
+            pack_res = json.loads(client.call_tool("md_annotate", {"action": "load_pack", "name": "linux", "path": str(bin_v1)}))
+            assert pack_res.get("pack") == "linux", pack_res
+
+            xref_multi = json.loads(
+                client.call_tool("md_query", {"action": "cross_refs", "refs": [str(bin_v1), str(bin_v2)]})
+            )
+            assert xref_multi["counts"]["shared_symbols"] >= 1, xref_multi
+
+            deobf_res = json.loads(
+                client.call_tool("md_analyze", {"action": "deobf", "target": "nv_probe_regs", "path": str(bin_v1)})
+            )
+            assert deobf_res.get("function_name") == "nv_probe_regs", deobf_res
+
+            slice_res = json.loads(
+                client.call_tool(
+                    "md_analyze",
+                    {"action": "slice", "target": "nv_probe_regs", "mode": "backward", "path": str(bin_v1)},
+                )
+            )
+            assert slice_res.get("mode") == "backward", slice_res
+
+            ext_res = json.loads(
+                client.call_tool(
+                    "md_analyze",
+                    {"action": "extract", "target": "nv_probe_regs", "mode": "compile", "path": str(bin_v1)},
+                )
+            )
+            assert ext_res.get("root_function") == "nv_probe_regs" and ext_res.get("compiles_cleanly") is True, ext_res
+
+            sig_res = json.loads(client.call_tool("md_hw", {"action": "sig_info", "path": str(bin_v1)}))
+            assert sig_res.get("format") == "elf" and "hardening" in sig_res, sig_res
+
+            mig_res = json.loads(
+                client.call_tool(
+                    "md_annotate",
+                    {"action": "migrate", "target": str(bin_v1), "path": str(bin_v2), "prefix": "dry_run"},
+                )
+            )
+            assert mig_res.get("dry_run") is True and mig_res.get("migrated_count", 0) >= 1, mig_res
+
+            # 10. LRU eviction (max_workers=2): opening bin_v3 evicts oldest worker cleanly
             opened3 = json.loads(client.call_tool("md_open", {"path": str(bin_v3)}))
             assert len(opened3["pool"]) <= 2
 
-            # 10. Structured self-correcting error hints on bad args
+            # 11. Structured self-correcting error hints on bad args
             err_msg = client.call_tool("md_annotate", {"action": "import_defs"}, expect_error=True)
             assert "header_path" in err_msg and "header_text" in err_msg
             err_cp = client.call_tool("md_query", {"action": "call_path", "query": "only_one"}, expect_error=True)

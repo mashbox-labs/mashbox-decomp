@@ -1,0 +1,17 @@
+[package]
+name = "fd-trace"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Dynamic execution trace ingestion (drcov/JSON), indirect-call annotation, and differential coverage"
+
+[lints]
+workspace = true
+
+[dependencies]
+fd-core.workspace = true
+fd-discover.workspace = true
+fd-pipeline.workspace = true
+fd-project.workspace = true
+rustc-hash.workspace = true

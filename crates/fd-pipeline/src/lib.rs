@@ -80,12 +80,14 @@ pub use text::image_info;
 pub use vcalls::VcallCounts;
 pub use worker::{FuncOutput, IrStage, Summary, TextOptions, VerifyOptions, Worker};
 
-// What the command-line tool needs from the lower crates.
+// What the command-line tool and analysis crates need from the lower crates.
 pub use fd_classes;
-pub use fd_core::{Diagnostic, Va, prof};
+pub use fd_core::{self, Diagnostic, Va, prof};
 pub use fd_data;
-pub use fd_discover::FuncId;
-pub use fd_image::{Arch, Compiler, Format, Image, SectionKind, SymbolKind, Toolchain};
+pub use fd_discover::{self, FuncId};
+pub use fd_image::{self, Arch, Compiler, Format, Image, SectionKind, SymbolKind, Toolchain};
+pub use fd_ir;
 pub use fd_libid;
 pub use fd_names;
+pub use fd_opt;
 pub use fd_project;

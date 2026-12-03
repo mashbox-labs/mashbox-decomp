@@ -29,11 +29,11 @@ struct Command {
     run: fn(&Args) -> Result<ExitCode, Failure>,
 }
 
-/// Positional arguments after FILE that a command takes (`annotate FILE func 0x1234`, `diff A B`).
+/// Positional arguments after FILE that a command takes (`annotate FILE func 0x1234`, `diff A B`, `trace FILE import`, `migrate OLD NEW`).
 fn extra_positionals(command: &Command) -> usize {
     match command.name {
         "annotate" => 3,
-        "diff" => 1,
+        "diff" | "trace" | "migrate" => 1,
         _ => 0,
     }
 }
@@ -757,6 +757,148 @@ const COMMANDS: &[Command] = &[
         flags: &[("--extract", true), ("--json", false)],
         run: diff_container::cmd_container,
     },
+    Command {
+        name: "deobf",
+        usage: "deobf FILE (--function NAME | --address VA) [--no-mba] [--no-opaque] [--no-cff] [--emu-strings] [--resolve-hashes] [--json] [--jobs N]",
+        about: "Verified IR-level deobfuscation and defensive forensics: test-vector-verified MBA\n\
+                simplification, opaque predicate detection, CFF dispatcher detection, bounded\n\
+                string-decryptor emulation, and API hash resolution (ror13, djb2, fnv1a, crc32, sdbm).",
+        flags: &[
+            ("--function", true),
+            ("--address", true),
+            ("--no-mba", false),
+            ("--no-opaque", false),
+            ("--no-cff", false),
+            ("--emu-strings", false),
+            ("--resolve-hashes", false),
+            ("--json", false),
+            JOBS,
+            PDB,
+            NO_DEBUG,
+            NO_LIBSIG,
+            COMPILER,
+            LIBSIG,
+            NO_CLASS_METADATA,
+            PROJECT,
+            NO_PROJECT,
+            FORCE,
+        ],
+        run: analyze::cmd_deobf,
+    },
+    Command {
+        name: "slice",
+        usage: "slice FILE [--function NAME | --address VA] [--direction backward|forward|dataflow] [--var NAME] [--profile io-memory|command-exec|config-flow] [--source CSV] [--sink CSV] [--depth N] [--limit N] [--json] [--jobs N]",
+        about: "Static SSA backward/forward program slicing and inter-procedural source-to-sink\n\
+                dataflow analysis with dominating bounds/validation guard detection.",
+        flags: &[
+            ("--function", true),
+            ("--address", true),
+            ("--direction", true),
+            ("--var", true),
+            ("--profile", true),
+            ("--source", true),
+            ("--sink", true),
+            ("--depth", true),
+            ("--limit", true),
+            ("--json", false),
+            JOBS,
+            PDB,
+            NO_DEBUG,
+            NO_LIBSIG,
+            COMPILER,
+            LIBSIG,
+            NO_CLASS_METADATA,
+            PROJECT,
+            NO_PROJECT,
+            FORCE,
+        ],
+        run: analyze::cmd_slice,
+    },
+    Command {
+        name: "trace",
+        usage: "trace FILE (import|diff|annotate) [--trace PATH] [--trace-a PATH] [--trace-b PATH] [--name LABEL] [--function NAME | --address VA] [--json] [--jobs N]",
+        about: "Dynamic execution trace ingestion (drcov v2 or JSON), .fdproj/traces/ persistence,\n\
+                differential block/function coverage, and inline indirect-call C annotations.",
+        flags: &[
+            ("--trace", true),
+            ("--trace-a", true),
+            ("--trace-b", true),
+            ("--name", true),
+            ("--function", true),
+            ("--address", true),
+            ("--json", false),
+            JOBS,
+            PDB,
+            NO_DEBUG,
+            NO_LIBSIG,
+            COMPILER,
+            LIBSIG,
+            NO_CLASS_METADATA,
+            PROJECT,
+            NO_PROJECT,
+            FORCE,
+        ],
+        run: analyze::cmd_trace,
+    },
+    Command {
+        name: "extract",
+        usage: "extract FILE (--function NAME | --address VA) [--depth N] [--max-functions N] [--no-verify] [--vectors N] [--compile-check] [--out PATH] [--json] [--jobs N]",
+        about: "Extract a function and its local callees into a standalone compilable C11 file,\n\
+                verified against the binary's IR/AST oracle on corner and random input vectors.",
+        flags: &[
+            ("--function", true),
+            ("--address", true),
+            ("--depth", true),
+            ("--max-functions", true),
+            ("--no-verify", false),
+            ("--vectors", true),
+            ("--compile-check", false),
+            ("--out", true),
+            ("--json", false),
+            JOBS,
+            PDB,
+            NO_DEBUG,
+            NO_LIBSIG,
+            COMPILER,
+            LIBSIG,
+            NO_CLASS_METADATA,
+            PROJECT,
+            NO_PROJECT,
+            FORCE,
+        ],
+        run: analyze::cmd_extract,
+    },
+    Command {
+        name: "migrate",
+        usage: "migrate OLD_BIN NEW_BIN [--old-project DIR] [--new-project DIR] [--min-confidence F] [--dry-run] [--force] [--json] [--jobs N]",
+        about: "Port an existing .fdproj/ (annotations, signatures, types.h, defs.jsonl) from\n\
+                OLD_BIN onto NEW_BIN using semantic matching, flagging modified functions for review.",
+        flags: &[
+            ("--old-project", true),
+            ("--new-project", true),
+            ("--min-confidence", true),
+            ("--dry-run", false),
+            ("--json", false),
+            JOBS,
+            PDB,
+            NO_DEBUG,
+            NO_LIBSIG,
+            COMPILER,
+            LIBSIG,
+            NO_CLASS_METADATA,
+            FORCE,
+        ],
+        run: analyze::cmd_migrate,
+    },
+    Command {
+        name: "sig-info",
+        usage: "sig-info FILE [--json]",
+        about: "Read-only code-signature and binary hardening inspector for PE/.sys (Authenticode,\n\
+                checksum, CFG/HVCI), Linux ELF/.ko (module signature, .modinfo, RELRO/NX/PIE),\n\
+                and macOS Mach-O (LC_CODE_SIGNATURE, Team ID, CDHash, entitlements).",
+        flags: &[("--json", false)],
+        run: analyze::cmd_sig_info,
+    },
 ];
 
 struct Args {
@@ -864,6 +1006,7 @@ fn parse_number(text: &str) -> Option<u64> {
 }
 
 mod agents;
+mod analyze;
 mod diff_container;
 mod libsig;
 mod mcp;
@@ -1003,7 +1146,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn open_session(args: &Args) -> Result<Session, Failure> {
+pub(crate) fn open_session(args: &Args) -> Result<Session, Failure> {
     let session = fd_pipeline::open(&args.file, &args.options()?)
         .map_err(|e| usage_error(format!("{}: {e}", args.file)))?;
     for message in session.debug_messages() {
@@ -1047,7 +1190,7 @@ fn out(text: &str) -> Result<(), Failure> {
     }
 }
 
-fn select(session: &Session, args: &Args) -> Result<FuncId, Failure> {
+pub(crate) fn select(session: &Session, args: &Args) -> Result<FuncId, Failure> {
     match (args.value("--function"), args.value("--address")) {
         (Some(name), None) => session.select(Selector::Name(name)).map_err(|e| match e {
             SelectError::NotFound => {

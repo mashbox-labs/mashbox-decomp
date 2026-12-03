@@ -1721,14 +1721,12 @@ impl Worker {
     }
 
     /// Appends the IR of function `id` at `stage` to `out`.
-    pub(crate) fn ir_text(
+    pub(crate) fn lift_ir(
         &mut self,
         session: &Session,
         id: FuncId,
         stage: IrStage,
-        options: TextOptions,
-        out: &mut String,
-    ) -> Result<(), String> {
+    ) -> Result<&Function, String> {
         self.build_graph(session, id).map_err(|e| format!("discovery produced an invalid graph: {e}"))?;
         // Callees are not processed here: every call keeps the ABI's defaults.
         self.resolver.prepare(&self.graph, id, session.program(), session.isa(), session.abi(), None);
@@ -1755,8 +1753,20 @@ impl Worker {
                 );
             }
         }
+        Ok(&self.func)
+    }
+
+    pub(crate) fn ir_text(
+        &mut self,
+        session: &Session,
+        id: FuncId,
+        stage: IrStage,
+        options: TextOptions,
+        out: &mut String,
+    ) -> Result<(), String> {
+        let func = self.lift_ir(session, id, stage)?;
         let start = out.len();
-        fd_ir::print(&self.func, out);
+        fd_ir::print(func, out);
         if !options.addresses {
             text::strip_provenance(out, start);
         }

@@ -18,12 +18,13 @@ import shutil
 import signal
 import subprocess
 import sys
+import time
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
 SERVER_NAME = "mashbox-decomp-mcp"
-SERVER_VERSION = "0.2.0"
+SERVER_VERSION = "0.3.0"
 MODERN_PROTOCOL = "2026-07-28"
 LEGACY_PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 ALL_PROTOCOLS = (MODERN_PROTOCOL, *LEGACY_PROTOCOLS)
@@ -34,6 +35,61 @@ SERVER_INFO_KEY = "io.modelcontextprotocol/serverInfo"
 HEX_ADDR_RE = re.compile(r"^0[xX][0-9a-fA-F]+$")
 PR_SET_PDEATHSIG = 1
 DEFAULT_MAX_WORKERS = 3
+DEFAULT_JOBS = 4
+DEFAULT_MAX_JOBS = 8
+DEFAULT_IDLE_SEC = 600
+PRESET_PACKS = ("wdk", "linux", "posix_net")
+SURFACE_CATEGORIES = ("urls", "routes", "ipc_paths", "env_vars", "network_apis", "ioctl_hints")
+
+URL_RE = re.compile(r"\b(?:https?|wss?|grpc|ftp)://[^\s\"'<>\\]{3,256}", re.IGNORECASE)
+ROUTE_RE = re.compile(
+    r"(?:^|[\s\"'(])(/(?:api|v[0-9]+|graphql|healthz?|readyz?|livez?|metrics|oauth2?|"
+    r"auth|login|logout|token|admin|rpc|ws|wss|webhook|status|version|users?|sessions?|"
+    r"orders?|events?|internal|debug|config|upload|download|search|query|subscribe)"
+    r"(?:/[A-Za-z0-9._:@{}-]*)*)"
+)
+ROUTE_NOISE_RE = re.compile(
+    r"(?:^/(?:lib|lib64|usr|etc|proc|sys|bin|sbin|home|var/lib|opt)/|\.(?:so|dll|dylib|a|o)(?:\.[0-9]+)*$)",
+    re.IGNORECASE,
+)
+WIN_IPC_RE = re.compile(
+    r"(?:\\\\[.?]\\[^\s\"'<>]{2,160}|\\(?:Device|DosDevices|\?\?|BaseNamedObjects|RPC Control)\\[^\s\"'<>]{1,160})",
+    re.IGNORECASE,
+)
+UNIX_IPC_RE = re.compile(
+    r"(?:(?:/var)?/run/[A-Za-z0-9._/@-]{2,160}|/tmp/[A-Za-z0-9._-]*sock[A-Za-z0-9._-]*|"
+    r"/dev/[A-Za-z0-9._/-]{2,120}|@/[A-Za-z0-9._/-]{2,120})"
+)
+ENV_VAR_RE = re.compile(r"^[A-Z][A-Z0-9]{1,20}(?:_[A-Z0-9]{1,24}){1,6}$")
+ENV_NOISE_PREFIXES = (
+    "GLIBC_", "GLIBCXX_", "CXXABI_", "GCC_", "SUNW_", "R_X86_", "ELF_", "SHN_", "SHT_",
+    "STT_", "STB_", "IMAGE_", "ERROR_", "STATUS_", "NTSTATUS_", "IOCTL_", "FSCTL_",
+    "SIG", "AF_", "SOCK_", "SOL_", "IPPROTO_", "MAP_", "PROT_", "SEEK_", "UTF_", "ISO_", "ASCII_",
+)
+IOCTL_NAMED_RE = re.compile(r"\b(?:IOCTL_[A-Z0-9_]{2,64}|FSCTL_[A-Z0-9_]{2,64}|CTL_CODE\s*\([^)]{3,80}\))")
+IOCTL_HEX_RE = re.compile(r"\b0[xX][0-9a-fA-F]{6,8}\b")
+IOCTL_CONTEXT_RE = re.compile(r"\b(?:ioctl|fsctl|ctl_code|deviceiocontrol|devctl|cmd_code|control_code)\b", re.IGNORECASE)
+NET_EXACT_NAMES = frozenset({
+    "socket", "socketpair", "connect", "bind", "listen", "accept", "accept4",
+    "send", "sendto", "sendmsg", "sendmmsg", "recv", "recvfrom", "recvmsg", "recvmmsg",
+    "setsockopt", "getsockopt", "shutdown", "getaddrinfo", "getnameinfo", "gethostbyname",
+    "epoll_create", "epoll_create1", "epoll_ctl", "epoll_wait", "epoll_pwait",
+    "poll", "ppoll", "select", "pselect", "ioctl", "shm_open", "mq_open", "mkfifo",
+})
+NET_PREFIXES = (
+    "deviceiocontrol", "ntdeviceiocontrolfile", "iocreatedevice", "iocreatesymboliclink",
+    "createnamedpipe", "connectnamedpipe", "callnamedpipe", "transactnamedpipe",
+    "winhttp", "internetopen", "internetconnect", "httpopenrequest", "httpsendrequest",
+    "wsastartup", "wsasocket", "wsaconnect", "wsasend", "wsarecv", "wsapoll",
+    "curl_", "ssl_connect", "ssl_read", "ssl_write", "ssl_ctx_", "grpc_",
+    "rpcserver", "rpcbinding", "ndrclientcall", "dbus_", "zmq_", "nghttp2_", "evhttp_",
+)
+CRT_BOILERPLATE_SYMBOLS = frozenset({
+    "_start", "_init", "_fini", "__libc_start_main", "__cxa_finalize", "__cxa_atexit",
+    "frame_dummy", "register_tm_clones", "deregister_tm_clones", "__do_global_dtors_aux",
+    "__gmon_start__", "__stack_chk_fail", "_ITM_registerTMCloneTable", "_ITM_deregisterTMCloneTable",
+    "__security_check_cookie", "__security_init_cookie", "_RTC_CheckStackVars",
+})
 
 DRIVER_HINTS_RE = re.compile(
     r"(\.(ko|sys|kext|efi)$|(nvidia|nvrm|nvuvm|amdgpu|radeon|i915|xe|drm|cuda|ane|fpga|pci|gpu|driver))",
@@ -41,13 +97,14 @@ DRIVER_HINTS_RE = re.compile(
 )
 
 INSTRUCTIONS = (
-    "mashbox-decomp: 7-tool multi-binary decompiler MCP (LRU pool of resident workers). "
-    "Workflow: md_open(path) -> md_query('hot_trees'|'functions'|'strings'|'xrefs'|'call_path'|'defs') "
+    "mashbox-decomp: 8-tool multi-binary decompiler MCP (LRU pool of resident workers). "
+    "Workflow: md_open(path) -> md_query('hot_trees'|'surface'|'functions'|'strings'|'xrefs'|'call_path'|'cross_refs'|'defs') "
     "or md_hw('hw_scan'|'search_const') -> md_decompile(target, depth=0..3) -> "
-    "md_annotate('project_init'|'import_defs'|'rename'|'sig'|'types'|'comment'|'changes_since') -> md_diff."
+    "md_analyze('deobf'|'slice'|'trace') -> "
+    "md_annotate('project_init'|'load_pack'|'import_defs'|'rename'|'sig'|'field'|'types'|'comment'|'changes_since') -> md_diff."
 )
 
-# Compact 7-tool schema kept well under ~1,100 tokens total.
+# Compact 8-tool schema kept strictly under 1,100 tokens total.
 TOOLS: list[dict[str, Any]] = [
     {
         "name": "md_open",
@@ -56,7 +113,7 @@ TOOLS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "path": {"type": "string", "description": "ELF/PE/Mach-O/.ko/.sys path."},
-                "project": {"type": "string", "description": "Optional .fdproj dir."},
+                "project": {"type": "string"},
                 "jobs": {"type": "integer"},
             },
             "required": ["path"],
@@ -65,7 +122,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "md_decompile",
-        "description": "Decompile func (depth=0) with facts & reg defs, or hot call tree (depth>=1).",
+        "description": "Decompile func (depth=0) with facts/defs, or hot call tree (depth>=1).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -74,7 +131,7 @@ TOOLS: list[dict[str, Any]] = [
                 "addresses": {"type": "boolean"},
                 "max_bytes": {"type": "integer"},
                 "offset": {"type": "integer"},
-                "depth": {"type": "integer", "description": "0=single; >=1=decompile_tree."},
+                "depth": {"type": "integer"},
                 "direction": {"type": "string", "enum": ["callees", "callers", "both"]},
                 "max_functions": {"type": "integer"},
                 "rank_by": {"type": "string", "enum": ["activity", "bfs"]},
@@ -100,7 +157,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "md_query",
-        "description": "Query index, xrefs, call graph, defs, hot_trees & call_path ('A->B').",
+        "description": "Query index, graphs, surface endpoints, cross_refs, defs, hot_trees & call_path.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -121,13 +178,15 @@ TOOLS: list[dict[str, Any]] = [
                         "defs",
                         "hot_trees",
                         "call_path",
+                        "surface",
+                        "cross_refs",
                     ],
                 },
-                "query": {"type": "string", "description": "Filter, name/0x, str:/global:/class:, or A->B."},
+                "query": {"type": "string"},
                 "limit": {"type": "integer"},
                 "cursor": {"type": "string"},
                 "depth": {"type": "integer"},
-                "refs": {"type": "array", "items": {"type": "object"}},
+                "refs": {"type": "array"},
                 "to": {"type": "string"},
                 "decompile": {"type": "boolean"},
                 "path": {"type": "string"},
@@ -138,13 +197,13 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "md_hw",
-        "description": "Hardware/driver RE: MMIO/PCI scan, constants, byte pattern, read_mem, GPU containers.",
+        "description": "Hardware/driver RE: hw_scan, search_const, search_bytes, read_mem, inspect_container, sig_info.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["hw_scan", "search_const", "search_bytes", "read_mem", "inspect_container"],
+                    "enum": ["hw_scan", "search_const", "search_bytes", "read_mem", "inspect_container", "sig_info"],
                 },
                 "query": {"type": "string"},
                 "value": {"type": ["string", "integer"]},
@@ -162,7 +221,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "md_annotate",
-        "description": "Persist project: init, rename, sig, C types, C #define headers, comments, changes_since.",
+        "description": "Persist/rebase .fdproj: init, load_pack, types, field, rename, sig, defs, comments, migrate.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -172,17 +231,21 @@ TOOLS: list[dict[str, Any]] = [
                         "project_init",
                         "rename",
                         "sig",
+                        "field",
                         "types",
+                        "load_pack",
                         "import_defs",
                         "comment",
                         "changes_since",
                         "project_status",
+                        "migrate",
                     ],
                 },
                 "target": {"type": "string"},
                 "name": {"type": "string"},
                 "sig": {"type": "string"},
                 "decl": {"type": "string"},
+                "offset": {"type": ["string", "integer"]},
                 "comment": {"type": "string"},
                 "header_path": {"type": "string"},
                 "header_text": {"type": "string"},
@@ -196,7 +259,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "md_diff",
-        "description": "Two-binary structural or per-function pseudocode diff via LRU pool.",
+        "description": "Two-binary structural or per-function C diff via LRU pool.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -207,6 +270,31 @@ TOOLS: list[dict[str, Any]] = [
                 "limit": {"type": "integer"},
             },
             "required": ["path_a", "path_b"],
+        },
+        "annotations": {"readOnlyHint": True},
+    },
+    {
+        "name": "md_analyze",
+        "description": "IR/trace passes: deobf, slice (SSA/guards), trace (drcov/JSON), extract (verified C11).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["deobf", "slice", "trace", "extract"]},
+                "target": {"type": "string"},
+                "mode": {"type": "string"},
+                "var": {"type": "string"},
+                "profile": {"type": "string"},
+                "source": {"type": "string"},
+                "sink": {"type": "string"},
+                "trace": {"type": "string"},
+                "trace_a": {"type": "string"},
+                "trace_b": {"type": "string"},
+                "name": {"type": "string"},
+                "depth": {"type": "integer"},
+                "limit": {"type": "integer"},
+                "path": {"type": "string"},
+            },
+            "required": ["action"],
         },
         "annotations": {"readOnlyHint": True},
     },
@@ -281,6 +369,7 @@ class ServeWorker:
         self.cached_info: dict[str, Any] | None = None
         self.supported_ops: set[str] | None = None
         self.last_token: int = 0
+        self.last_used: float = time.monotonic()
 
         fd_bin = _find_binary()
         cmd = [fd_bin, "serve", binary_path, "--jobs", str(jobs)]
@@ -409,12 +498,32 @@ class WorkerPool:
     """LRU pool of up to `max_workers` resident `serve` processes."""
 
     def __init__(self, max_workers: int | None = None) -> None:
-        env_max = os.environ.get("MASHBOX_DECOMP_MAX_WORKERS", "").strip()
+        env_max = os.environ.get("MASHBOX_DECOMP_MAX_WORKERS", os.environ.get("FAST_DECOMP_MAX_WORKERS", "")).strip()
         raw = max_workers if max_workers is not None else (int(env_max) if env_max.isdigit() else DEFAULT_MAX_WORKERS)
         self.max_workers = max(1, min(8, raw))
-        self.default_jobs = max(1, min(64, int(os.environ.get("FAST_DECOMP_JOBS", "8"))))
+        env_cap = os.environ.get("FAST_DECOMP_MAX_JOBS", "").strip()
+        self.max_jobs = max(1, min(64, int(env_cap) if env_cap.isdigit() else DEFAULT_MAX_JOBS))
+        env_jobs = os.environ.get("FAST_DECOMP_JOBS", "").strip()
+        raw_jobs = int(env_jobs) if env_jobs.isdigit() else DEFAULT_JOBS
+        self.default_jobs = max(1, min(self.max_jobs, raw_jobs))
+        env_idle = os.environ.get("FAST_DECOMP_IDLE_SEC", "").strip()
+        self.idle_sec = max(0, int(env_idle)) if env_idle.isdigit() else DEFAULT_IDLE_SEC
         self._workers: OrderedDict[tuple[str, str | None], ServeWorker] = OrderedDict()
         self._active_key: tuple[str, str | None] | None = None
+
+    def reap_idle(self) -> int:
+        if self.idle_sec <= 0:
+            return 0
+        now = time.monotonic()
+        reaped = 0
+        for key, worker in list(self._workers.items()):
+            if (now - worker.last_used) > self.idle_sec:
+                worker.close()
+                del self._workers[key]
+                if self._active_key == key:
+                    self._active_key = None
+                reaped += 1
+        return reaped
 
     def close_all(self) -> None:
         for worker in list(self._workers.values()):
@@ -437,12 +546,13 @@ class WorkerPool:
                     f"project dir `{project}` has no project.toml yet; omit `project` to use "
                     f"default `{resolved}.fdproj` and call md_annotate(action='project_init')"
                 )
-        j = max(1, min(64, int(jobs if jobs is not None else self.default_jobs)))
+        j = max(1, min(self.max_jobs, int(jobs if jobs is not None else self.default_jobs)))
         key = (resolved, resolved_proj)
 
         existing = self._workers.get(key)
         if existing is not None:
             if existing.alive() and existing.matches_disk() and (jobs is None or existing.jobs == j):
+                existing.last_used = time.monotonic()
                 self._workers.move_to_end(key)
                 self._active_key = key
                 return existing, True
@@ -467,6 +577,7 @@ class WorkerPool:
         if self._active_key is not None and self._active_key in self._workers:
             w = self._workers[self._active_key]
             if w.alive():
+                w.last_used = time.monotonic()
                 self._workers.move_to_end(self._active_key)
                 return w
             w.close()
@@ -476,6 +587,7 @@ class WorkerPool:
             last_key = next(reversed(self._workers))
             w = self._workers[last_key]
             if w.alive():
+                w.last_used = time.monotonic()
                 self._active_key = last_key
                 return w
         raise RuntimeError(
@@ -824,6 +936,15 @@ def _handle_query(pool: WorkerPool, args: dict[str, Any]) -> str:
                     continue
             raise
 
+    if action == "surface":
+        return json.dumps(_extract_surface(worker, query=query, limit=limit), indent=2)
+
+    if action == "cross_refs":
+        raw_refs = args.get("refs")
+        if raw_refs is None and query and "," in query:
+            raw_refs = [p.strip() for p in query.split(",") if p.strip()]
+        return json.dumps(_run_cross_refs(pool, raw_refs, query="" if raw_refs and "," in query else query, limit=limit), indent=2)
+
     raise ValueError(f"unsupported md_query action: `{action}`")
 
 
@@ -835,6 +956,27 @@ def _handle_hw(pool: WorkerPool, args: dict[str, Any]) -> str:
     query = str(args.get("query") or "").strip()
 
     # inspect_container works on both open executables and standalone GPU/VBIOS/firmware files.
+    if action == "sig_info":
+        target_path = args.get("path")
+        if isinstance(target_path, str) and target_path.strip():
+            resolved = os.path.realpath(os.path.expanduser(target_path.strip()))
+            if not os.path.isfile(resolved):
+                raise FileNotFoundError(f"binary not found: {target_path}")
+            if pool._workers:
+                w = pool.get()
+                return json.dumps(w.call("sig_info", {"path": resolved}), indent=2)
+            proc = subprocess.run(
+                [_find_binary(), "sig-info", resolved, "--json"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if proc.returncode != 0:
+                raise RuntimeError(proc.stderr.strip() or f"sig-info exited with {proc.returncode}")
+            return proc.stdout.strip()
+        worker = pool.get()
+        return json.dumps(worker.call("sig_info", {}), indent=2)
+
     if action == "inspect_container":
         target_path = args.get("path")
         extract_dir: str | None = None
@@ -984,8 +1126,62 @@ def _handle_annotate(pool: WorkerPool, args: dict[str, Any]) -> str:
         sig = args.get("sig")
         if not isinstance(target, str) or not target.strip() or not isinstance(sig, str) or not sig.strip():
             raise ValueError("action='sig' requires `target` (func name/0x) and `sig` (C prototype)")
-        rec = {"func": _resolve_func_address(worker, target), "sig": sig.strip()}
+        addr = _resolve_func_address(worker, target)
+        new_name = args.get("name")
+        if isinstance(new_name, str) and new_name.strip():
+            recs = [{"func": addr, "sig": sig.strip()}, {"func": addr, "name": new_name.strip()}]
+            res = worker.call("annotate", {"records": recs})
+        else:
+            res = worker.call("annotate", {"record": {"func": addr, "sig": sig.strip()}})
+        # Rewrite CLI-only hint text into MCP wording so agents aren't told to pass --name.
+        for item in res.get("results") or []:
+            if isinstance(item, dict) and isinstance(item.get("note"), str):
+                item["note"] = item["note"].replace("add --name ", "pass `name` or call md_annotate(action='rename') with ")
+        return json.dumps(res, indent=2)
+
+    if action == "load_pack":
+        pack = str(args.get("name") or args.get("target") or args.get("decl") or "").strip().lower()
+        if pack not in PRESET_PACKS:
+            raise ValueError(f"action='load_pack' requires `name` in {list(PRESET_PACKS)}")
+        pack_path = _find_preset_pack(pack)
+        decl_text = pack_path.read_text(encoding="utf-8")
+        auto_init = _ensure_project_initialized(worker)
+        res = worker.call("annotate", {"types": decl_text})
+        return json.dumps({"pack": pack, "auto_initialized": auto_init, **res}, indent=2)
+
+    if action == "field":
+        target = str(args.get("target") or "").strip()
+        field_name = str(args.get("name") or "").strip()
+        offset_val = args.get("offset")
+        field_type = str(args.get("decl") or args.get("sig") or "").strip()
+        if "+" in target and offset_val is None:
+            target, offset_val = [p.strip() for p in target.split("+", 1)]
+        elif ":" in target and offset_val is None:
+            target, offset_val = [p.strip() for p in target.split(":", 1)]
+        if not target or offset_val is None or (not field_name and not field_type):
+            raise ValueError(
+                "action='field' requires `target` (struct name or 'Struct+0x10'), `offset`, and `name` and/or `decl` (C type)"
+            )
+        off_str = hex(offset_val) if isinstance(offset_val, int) else str(offset_val).strip()
+        rec: dict[str, Any] = {"field": {"struct": target, "offset": off_str}}
+        if field_name:
+            rec["name"] = field_name
+        if field_type:
+            rec["type"] = field_type
         return json.dumps(worker.call("annotate", {"record": rec}), indent=2)
+
+    if action == "migrate":
+        old_bin = str(args.get("target") or "").strip()
+        if not old_bin:
+            raise ValueError("action='migrate' requires `target` (path to previous binary build)")
+        p = {"old_binary": os.path.expanduser(old_bin)}
+        if isinstance(args.get("header_path"), str) and args["header_path"].strip():
+            p["old_project"] = os.path.expanduser(args["header_path"].strip())
+        if str(args.get("prefix") or "").strip().lower() == "dry_run":
+            p["dry_run"] = True
+        if str(args.get("prefix") or "").strip().lower() == "force":
+            p["force"] = True
+        return json.dumps(worker.call("migrate", p), indent=2)
 
     if action == "comment":
         target = args.get("target")
@@ -1111,7 +1307,379 @@ def _handle_diff(pool: WorkerPool, args: dict[str, Any]) -> str:
     )
 
 
+def _unquote_string_text(raw: str) -> str:
+    s = raw.strip()
+    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+        try:
+            decoded = json.loads(s)
+            if isinstance(decoded, str):
+                return decoded
+        except Exception:
+            return s[1:-1]
+    return s
+
+
+def _parse_func_list(val: Any) -> list[str]:
+    if isinstance(val, list):
+        return [str(x).strip() for x in val if str(x).strip()]
+    if isinstance(val, str):
+        return [p.strip() for p in val.split(",") if p.strip()]
+    return []
+
+
+def _fetch_strings_paged(worker: ServeWorker, max_total: int = 2000) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+
+    def _pull(referenced_only: bool, budget: int) -> None:
+        cursor: str | None = None
+        while len(rows) < budget:
+            params: dict[str, Any] = {"limit": min(500, budget - len(rows))}
+            if referenced_only:
+                params["referenced"] = True
+            if cursor:
+                params["cursor"] = cursor
+            res = worker.call("strings", params)
+            batch = res.get("strings") or []
+            if not batch:
+                break
+            for item in batch:
+                key = (str(item.get("address", "")), str(item.get("text", "")))
+                if key not in seen:
+                    seen.add(key)
+                    rows.append(item)
+                    if len(rows) >= budget:
+                        break
+            cursor = res.get("next")
+            if not cursor:
+                break
+
+    _pull(True, min(1200, max_total))
+    if len(rows) < max_total:
+        _pull(False, max_total)
+    return rows
+
+
+def _fetch_functions_paged(
+    worker: ServeWorker,
+    max_total: int = 2000,
+    flag: str | None = None,
+) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    cursor: str | None = None
+    while len(rows) < max_total:
+        params: dict[str, Any] = {"limit": min(500, max_total - len(rows))}
+        if flag:
+            params["flag"] = flag
+        if cursor:
+            params["cursor"] = cursor
+        res = worker.call("functions", params)
+        batch = res.get("functions") or []
+        if not batch:
+            break
+        rows.extend(batch)
+        cursor = res.get("next")
+        if not cursor:
+            break
+    return rows[:max_total]
+
+
+def _is_network_api_name(name: str) -> bool:
+    s = name.strip()
+    if not s or s.startswith("sub_"):
+        return False
+    base = s.split("@", 1)[0]
+    if "::" in base:
+        base = base.rsplit("::", 1)[-1]
+    low = base.lower()
+    for pfx in ("__imp_", "imp_", "__isoc99_", "__libc_", "__"):
+        if low.startswith(pfx):
+            low = low[len(pfx):]
+    low_clean = low.lstrip("_")
+    if low_clean in NET_EXACT_NAMES:
+        return True
+    return any(low_clean.startswith(pfx) for pfx in NET_PREFIXES)
+
+
+def _is_env_var_candidate(text: str) -> bool:
+    if not (4 <= len(text) <= 64) or not ENV_VAR_RE.match(text):
+        return False
+    if any(text.startswith(pfx) for pfx in ENV_NOISE_PREFIXES):
+        return False
+    parts = text.split("_")
+    return len(parts) >= 2 and not all(p.isdigit() for p in parts[1:])
+
+
+def _extract_surface(
+    worker: ServeWorker,
+    query: str = "",
+    limit: int = 30,
+    resolve_api_callers: bool = True,
+) -> dict[str, Any]:
+    strings = _fetch_strings_paged(worker, max_total=2000)
+    imports = _fetch_functions_paged(worker, max_total=1000, flag="import-thunk")
+    if len(imports) < 50:
+        extra = _fetch_functions_paged(worker, max_total=600)
+        seen_addrs = {f.get("address") for f in imports}
+        for fn in extra:
+            if fn.get("address") not in seen_addrs:
+                imports.append(fn)
+                seen_addrs.add(fn.get("address"))
+
+    q = query.strip()
+    q_low = q.lower()
+    q_is_category = q_low in SURFACE_CATEGORIES
+    q_is_hex = _is_hex_addr(q)
+
+    grouped: dict[str, list[dict[str, Any]]] = {cat: [] for cat in SURFACE_CATEGORIES}
+    seen_entries: set[tuple[str, str, str]] = set()
+
+    def _add(kind: str, value: str, address: str, funcs: list[str]) -> None:
+        v = value.strip()
+        if not v:
+            return
+        key = (kind, v, address)
+        if key in seen_entries:
+            return
+        seen_entries.add(key)
+        grouped[kind].append({"kind": kind, "value": v, "address": address, "functions": funcs})
+
+    for row in strings:
+        text = _unquote_string_text(str(row.get("text", ""))).strip()
+        if not text:
+            continue
+        addr = str(row.get("address", ""))
+        funcs = _parse_func_list(row.get("functions", ""))
+
+        for m in URL_RE.finditer(text):
+            _add("urls", m.group(0).rstrip(".,;:)"), addr, funcs)
+        if not URL_RE.search(text):
+            for m in ROUTE_RE.finditer(text):
+                route = m.group(1).rstrip(".,;:)")
+                if not ROUTE_NOISE_RE.search(route):
+                    _add("routes", route, addr, funcs)
+        for m in WIN_IPC_RE.finditer(text):
+            _add("ipc_paths", m.group(0), addr, funcs)
+        for m in UNIX_IPC_RE.finditer(text):
+            _add("ipc_paths", m.group(0), addr, funcs)
+        if _is_env_var_candidate(text):
+            _add("env_vars", text, addr, funcs)
+        for m in IOCTL_NAMED_RE.finditer(text):
+            _add("ioctl_hints", m.group(0), addr, funcs)
+        if IOCTL_CONTEXT_RE.search(text):
+            for m in IOCTL_HEX_RE.finditer(text):
+                _add("ioctl_hints", f"{m.group(0)} ({text[:60]})", addr, funcs)
+        elif q_is_hex and q_low in text.lower():
+            _add("ioctl_hints", text[:120], addr, funcs)
+
+    net_funcs = [fn for fn in imports if _is_network_api_name(str(fn.get("name") or fn.get("c_name") or ""))]
+    caller_map: dict[str, list[str]] = {}
+    if resolve_api_callers and net_funcs:
+        batch_reqs = [
+            {"id": idx + 1, "op": "callers", "address": fn["address"], "depth": 1, "limit": 8}
+            for idx, fn in enumerate(net_funcs[:20])
+            if fn.get("address")
+        ]
+        if batch_reqs:
+            try:
+                bres = worker.call("batch", {"requests": batch_reqs})
+                for fn, sub in zip(net_funcs[:20], bres.get("responses") or []):
+                    if sub.get("ok"):
+                        callers = [c.get("name") or c.get("address") for c in (sub.get("result") or {}).get("callers") or []]
+                        caller_map[fn["address"]] = [str(c) for c in callers if c]
+            except Exception:
+                pass
+
+    for fn in net_funcs:
+        addr = str(fn.get("address", ""))
+        fname = str(fn.get("name") or fn.get("c_name") or "")
+        _add("network_apis", fname, addr, caller_map.get(addr, []))
+
+    counts = {cat: len(items) for cat, items in grouped.items()}
+    filtered: list[dict[str, Any]] = []
+    for cat in SURFACE_CATEGORIES:
+        if q_is_category and cat != q_low:
+            continue
+        for entry in grouped[cat]:
+            if q and not q_is_category:
+                hay = f"{entry['kind']} {entry['value']} {' '.join(entry['functions'])}".lower()
+                if q_low not in hay:
+                    continue
+            filtered.append(entry)
+
+    capped = filtered[:limit]
+    capped_grouped: dict[str, list[dict[str, Any]]] = {}
+    for entry in capped:
+        capped_grouped.setdefault(entry["kind"], []).append(entry)
+    return {
+        "path": worker.binary_path,
+        "scanned_strings": len(strings),
+        "counts": counts,
+        "total_matched": len(filtered),
+        "truncated": len(filtered) > limit,
+        "categories": capped_grouped,
+        "entries": capped,
+    }
+
+
+def _collect_cross_ref_profile(worker: ServeWorker) -> dict[str, Any]:
+    funcs = _fetch_functions_paged(worker, max_total=2000)
+    symbols: dict[str, str] = {}
+    for fn in funcs:
+        name = str(fn.get("name") or "").strip()
+        if not name or name.startswith("sub_") or name in CRT_BOILERPLATE_SYMBOLS:
+            continue
+        symbols.setdefault(name, str(fn.get("address", "")))
+    surface = _extract_surface(worker, query="", limit=5000, resolve_api_callers=False)
+    ipc_paths: dict[str, dict[str, Any]] = {}
+    endpoints: dict[str, dict[str, Any]] = {}
+    for entry in surface["entries"]:
+        if entry["kind"] == "ipc_paths":
+            ipc_paths.setdefault(entry["value"], {"address": entry["address"], "functions": entry["functions"]})
+        elif entry["kind"] in ("urls", "routes"):
+            endpoints.setdefault(entry["value"], {"kind": entry["kind"], "address": entry["address"], "functions": entry["functions"]})
+    return {"path": worker.binary_path, "symbols": symbols, "ipc_paths": ipc_paths, "endpoints": endpoints}
+
+
+def _run_cross_refs(pool: WorkerPool, refs: Any, query: str, limit: int) -> dict[str, Any]:
+    profiles: list[dict[str, Any]] = []
+    if refs:
+        if not isinstance(refs, list):
+            raise ValueError("cross_refs `refs` must be a list of binary paths (or {\"path\": ...} objects)")
+        seen_paths: set[str] = set()
+        for item in refs:
+            rpath = item.get("path") if isinstance(item, dict) else item
+            if not isinstance(rpath, str) or not rpath.strip():
+                raise ValueError("cross_refs `refs` entries must be binary path strings")
+            w, _ = pool.open(rpath)
+            if w.binary_path not in seen_paths:
+                seen_paths.add(w.binary_path)
+                profiles.append(_collect_cross_ref_profile(w))
+    else:
+        for w in list(pool._workers.values()):
+            profiles.append(_collect_cross_ref_profile(w))
+    if len(profiles) < 2:
+        raise ValueError("cross_refs needs at least 2 open binaries; call md_open on another or pass refs=[path1, path2]")
+
+    q = query.strip().lower()
+
+    def _intersect(field: str, kind_label: str) -> list[dict[str, Any]]:
+        buckets: dict[str, list[dict[str, Any]]] = {}
+        for prof in profiles:
+            bname = os.path.basename(prof["path"])
+            for val, meta in prof[field].items():
+                entry = {"binary": bname, "path": prof["path"]}
+                if isinstance(meta, dict):
+                    entry.update(meta)
+                else:
+                    entry["address"] = meta
+                buckets.setdefault(val, []).append(entry)
+        out: list[dict[str, Any]] = []
+        for val, occs in sorted(buckets.items(), key=lambda kv: (-len(kv[1]), kv[0])):
+            if len(occs) < 2:
+                continue
+            if q and q not in kind_label and q not in val.lower():
+                continue
+            out.append({"kind": kind_label, "value": val, "binaries": len(occs), "occurrences": occs})
+        return out
+
+    sym = _intersect("symbols", "symbols")
+    ipc = _intersect("ipc_paths", "ipc_paths")
+    ep = _intersect("endpoints", "endpoints")
+    return {
+        "binaries": [p["path"] for p in profiles],
+        "counts": {"shared_symbols": len(sym), "shared_ipc_paths": len(ipc), "shared_endpoints": len(ep)},
+        "shared_symbols": sym[:limit],
+        "shared_ipc_paths": ipc[:limit],
+        "shared_endpoints": ep[:limit],
+    }
+
+
+def _find_preset_pack(pack: str) -> Path:
+    here = Path(__file__).resolve().parent
+    for root in (here.parent.parent / "presets" / "types", here / "presets" / "types"):
+        cand = root / f"{pack}.h"
+        if cand.is_file():
+            return cand
+    raise FileNotFoundError(f"preset type pack `{pack}` not found")
+
+
+def _ensure_project_initialized(worker: ServeWorker) -> bool:
+    info = worker.call("info")
+    if info.get("project"):
+        return False
+    worker.call("project_init")
+    return True
+
+
+def _handle_analyze(pool: WorkerPool, args: dict[str, Any]) -> str:
+    action = args.get("action")
+    if not isinstance(action, str):
+        raise ValueError("md_analyze requires string `action` ('deobf', 'slice', or 'trace')")
+    worker = pool.get(args.get("path"))
+    target = args.get("target")
+
+    if action == "deobf":
+        if not isinstance(target, str) or not target.strip():
+            raise ValueError("md_analyze(action='deobf') requires `target` (function name or 0x address)")
+        p: dict[str, Any] = _target_selector(target)
+        return json.dumps(worker.call("deobf", p), indent=2)
+
+    if action == "slice":
+        p = {}
+        if isinstance(target, str) and target.strip():
+            p.update(_target_selector(target))
+        if isinstance(args.get("mode"), str) and args["mode"].strip():
+            p["direction"] = args["mode"].strip()
+        for key in ("var", "profile", "source", "sink"):
+            if isinstance(args.get(key), str) and args[key].strip():
+                p[key] = args[key].strip()
+        if args.get("depth") is not None:
+            p["depth"] = max(1, min(16, int(args["depth"])))
+        if args.get("limit") is not None:
+            p["limit"] = max(1, min(500, int(args["limit"])))
+        return json.dumps(worker.call("slice", p), indent=2)
+
+    if action == "trace":
+        mode = str(args.get("mode") or "").strip()
+        if not mode:
+            if args.get("trace_a") and args.get("trace_b"):
+                mode = "diff"
+            elif target:
+                mode = "annotate"
+            else:
+                mode = "import"
+        p = {"mode": mode}
+        if isinstance(target, str) and target.strip():
+            p.update(_target_selector(target))
+        for key in ("trace", "trace_a", "trace_b", "name"):
+            if isinstance(args.get(key), str) and args[key].strip():
+                p[key] = os.path.expanduser(args[key].strip()) if key != "name" else args[key].strip()
+        res = worker.call("trace", p)
+        if mode == "annotate" and isinstance(res.get("text"), str):
+            return res["text"]
+        return json.dumps(res, indent=2)
+
+    if action == "extract":
+        if not isinstance(target, str) or not target.strip():
+            raise ValueError("md_analyze(action='extract') requires `target` (function name or 0x address)")
+        p = _target_selector(target)
+        if args.get("depth") is not None:
+            p["depth"] = max(0, min(8, int(args["depth"])))
+        if args.get("limit") is not None:
+            p["max_functions"] = max(1, min(64, int(args["limit"])))
+        mode_s = str(args.get("mode") or "").strip().lower()
+        if "compile" in mode_s:
+            p["compile_check"] = True
+        if "no_verify" in mode_s:
+            p["verify"] = False
+        return json.dumps(worker.call("extract", p), indent=2)
+
+    raise ValueError(f"unsupported md_analyze action: `{action}` (expected deobf, slice, trace, or extract)")
+
+
 def _handle_tool(pool: WorkerPool, name: str, args: dict[str, Any]) -> str:
+    pool.reap_idle()
     if name == "md_open":
         return _handle_open(pool, args)
     if name == "md_decompile":
@@ -1126,6 +1694,8 @@ def _handle_tool(pool: WorkerPool, name: str, args: dict[str, Any]) -> str:
         return _handle_annotate(pool, args)
     if name == "md_diff":
         return _handle_diff(pool, args)
+    if name == "md_analyze":
+        return _handle_analyze(pool, args)
     raise KeyError(
         f"unknown tool `{name}`; available tools: " + ", ".join(t["name"] for t in TOOLS)
     )

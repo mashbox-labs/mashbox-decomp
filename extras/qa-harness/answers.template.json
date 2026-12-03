@@ -1,0 +1,40 @@
+{
+  "challenge_1": {
+    "modified_function": "",
+    "added_function": "",
+    "guard_summary": ""
+  },
+  "challenge_2": {
+    "mba_simplified": "",
+    "opaque_predicate_result": "",
+    "decrypted_string": "",
+    "resolved_hashes": {
+      "0x91AFCA54": "",
+      "0xCF31BB1F": ""
+    }
+  },
+  "challenge_3": {
+    "unguarded_function": "",
+    "guarded_function": "",
+    "source_api": "",
+    "sink_api": "",
+    "guard_bound": 0
+  },
+  "challenge_4": {
+    "endpoints": [],
+    "env_var": "",
+    "struct_offsets": {
+      "0x00": "",
+      "0x08": "",
+      "0x10": "",
+      "0x18": ""
+    }
+  },
+  "challenge_5": {
+    "recovery_only_function": "",
+    "normal_only_functions": [],
+    "indirect_call_from": "",
+    "indirect_call_target": "",
+    "uncovered_function": ""
+  }
+}

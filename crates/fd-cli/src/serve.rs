@@ -369,6 +369,75 @@ pub(crate) const OPS: &[Op] = &[
             p("extract_dir", Kind::Str, "optional directory to extract discovered container slices into"),
         ],
     },
+    Op {
+        name: "deobf",
+        about: "Verified IR-level deobfuscation on one function: test-vector-verified MBA simplification, opaque branch detection, CFF detection, bounded string-decryptor emulation, and API hash resolution.",
+        params: &[
+            FUNCTION,
+            ADDRESS,
+            p("mba", Kind::Bool, "enable verified MBA simplification (default true)"),
+            p("opaque", Kind::Bool, "enable opaque predicate detection (default true)"),
+            p("cff", Kind::Bool, "enable CFF dispatcher detection (default true)"),
+            p("emu_strings", Kind::Bool, "enable bounded string decryptor & stack-string recovery (default true)"),
+            p("resolve_hashes", Kind::Bool, "enable API hash resolution (default true)"),
+        ],
+    },
+    Op {
+        name: "slice",
+        about: "Static SSA backward/forward slicing on one function, or inter-procedural source-to-sink dataflow analysis with dominating guard detection.",
+        params: &[
+            FUNCTION,
+            ADDRESS,
+            p("direction", Kind::Str, "backward, forward, or dataflow"),
+            p("var", Kind::Str, "anchor SSA var, register, or callee name for backward/forward slice"),
+            p("profile", Kind::Str, "dataflow profile: io-memory, command-exec, or config-flow"),
+            p("source", Kind::Str, "comma-separated source function names"),
+            p("sink", Kind::Str, "comma-separated sink function names"),
+            p("depth", Kind::Int, "max inter-procedural call depth (default 4)"),
+            LIMIT_P,
+        ],
+    },
+    Op {
+        name: "trace",
+        about: "Dynamic execution trace ingestion (drcov v2 or JSON), differential coverage (diff), and inline C trace annotation (annotate).",
+        params: &[
+            req("mode", Kind::Str, "import, diff, or annotate"),
+            p("trace", Kind::Str, "trace file path or saved trace name (for import/annotate)"),
+            p("trace_a", Kind::Str, "first trace path or saved name (for diff/annotate)"),
+            p("trace_b", Kind::Str, "second trace path or saved name (for diff/annotate)"),
+            p("name", Kind::Str, "optional label when importing a trace"),
+            FUNCTION,
+            ADDRESS,
+        ],
+    },
+    Op {
+        name: "extract",
+        about: "Extract one function and its local callees into standalone compilable C11 source, verified against the IR/AST oracle on corner and random inputs.",
+        params: &[
+            FUNCTION,
+            ADDRESS,
+            p("depth", Kind::Int, "max local callee depth (default 3)"),
+            p("max_functions", Kind::Int, "max extracted functions (default 16)"),
+            p("verify", Kind::Bool, "verify via IR/AST oracle (default true)"),
+            p("vectors", Kind::Int, "verification vector count (default 64)"),
+            p("compile_check", Kind::Bool, "run `cc -std=c11 -fsyntax-only` check if available (default false)"),
+        ],
+    },
+    Op {
+        name: "migrate",
+        about: "Port an existing `.fdproj/` from `old_binary` onto the currently open binary using semantic matching, reloading the session project unless `dry_run` is true.",
+        params: &[
+            req("old_binary", Kind::Str, "path to the previous binary build whose `.fdproj/` should be migrated"),
+            p("old_project", Kind::Str, "optional path to old `.fdproj/` directory (default `<old_binary>.fdproj`)"),
+            p("dry_run", Kind::Bool, "preview migration without writing to disk (default false)"),
+            p("force", Kind::Bool, "overwrite existing target `.fdproj/` (default false)"),
+        ],
+    },
+    Op {
+        name: "sig_info",
+        about: "Read-only code-signature and binary hardening inspection (PE Authenticode/HVCI, Linux .ko module sig/.modinfo/RELRO/NX/PIE, Mach-O LC_CODE_SIGNATURE/Team ID/CDHash/entitlements). Inspects `path` when given, else the currently open binary.",
+        params: &[p("path", Kind::Str, "optional binary path (defaults to the open binary)")],
+    },
 ];
 
 /// Why a request was not answered: a stable code, a message, the command line's exit code for
@@ -757,6 +826,24 @@ impl Server {
     fn dispatch(&mut self, op: &str, params: &Params<'_>) -> Result<String, OpError> {
         if op == "inspect_container" {
             return self.op_inspect_container(params);
+        }
+        if op == "deobf" {
+            return self.op_deobf(params);
+        }
+        if op == "slice" {
+            return self.op_slice(params);
+        }
+        if op == "trace" {
+            return self.op_trace(params);
+        }
+        if op == "extract" {
+            return self.op_extract(params);
+        }
+        if op == "migrate" {
+            return self.op_migrate(params);
+        }
+        if op == "sig_info" {
+            return self.op_sig_info(params);
         }
         let mut j = JsonWriter::compact();
         j.begin_object();
@@ -1865,6 +1952,221 @@ impl Server {
             Vec::new()
         };
         Ok(report.to_json(true, &extracted))
+    }
+
+    fn compact_report_json(raw: &str) -> Result<String, OpError> {
+        let parsed = pjson::parse(raw)
+            .map_err(|e| failed("internal", format!("invalid report JSON: {e:?}")))?;
+        let mut out = String::with_capacity(raw.len());
+        pjson::write(&mut out, &parsed);
+        Ok(out)
+    }
+
+    fn op_deobf(&self, params: &Params<'_>) -> Result<String, OpError> {
+        let id = self.select(params)?;
+        let opts = fd_deobf::DeobfOptions {
+            mba_simplify: params.flag("mba", true)?,
+            fold_opaque: params.flag("opaque", true)?,
+            detect_cff: params.flag("cff", true)?,
+            emu_strings: params.flag("emu_strings", true)?,
+            resolve_hashes: params.flag("resolve_hashes", true)?,
+            verify_equiv: true,
+            max_emu_steps: 4096,
+        };
+        let mut worker = self.resident.worker();
+        let report = fd_deobf::analyze_function(self.session(), id, &mut worker, &opts)
+            .map_err(|e| failed("deobf", e))?;
+        Self::compact_report_json(&report.to_json())
+    }
+
+    fn op_slice(&self, params: &Params<'_>) -> Result<String, OpError> {
+        let has_target = params.get("function").is_some() || params.get("address").is_some();
+        let direction = match params.str("direction")? {
+            Some("backward") => fd_slice::SliceDirection::Backward,
+            Some("forward") => fd_slice::SliceDirection::Forward,
+            Some("dataflow") => fd_slice::SliceDirection::Dataflow,
+            Some(other) => {
+                return Err(bad(
+                    "bad-param",
+                    format!("`direction`: expected backward, forward, or dataflow, got `{other}`"),
+                ));
+            }
+            None => {
+                if params.get("profile").is_some()
+                    || params.get("source").is_some()
+                    || params.get("sink").is_some()
+                    || !has_target
+                {
+                    fd_slice::SliceDirection::Dataflow
+                } else {
+                    fd_slice::SliceDirection::Backward
+                }
+            }
+        };
+        let target_id = if has_target { Some(self.select(params)?) } else { None };
+        let split_csv = |key: &str| -> Result<Vec<String>, OpError> {
+            Ok(match params.str(key)? {
+                None => Vec::new(),
+                Some(s) => s.split(',').map(str::trim).filter(|x| !x.is_empty()).map(str::to_string).collect(),
+            })
+        };
+        let opts = fd_slice::SliceOptions {
+            direction,
+            target_var: params.str("var")?.map(str::to_string),
+            target_inst_va: None,
+            sources: split_csv("source")?,
+            sinks: split_csv("sink")?,
+            profile: params.str("profile")?.map(str::to_string),
+            max_depth: params.uint("depth")?.unwrap_or(4) as usize,
+            max_paths: params.uint("limit")?.unwrap_or(40).clamp(1, 500) as usize,
+        };
+        let report = match direction {
+            fd_slice::SliceDirection::Dataflow => {
+                fd_slice::trace_dataflow(self.session(), target_id, &opts).map_err(|e| failed("slice", e))?
+            }
+            fd_slice::SliceDirection::Backward | fd_slice::SliceDirection::Forward => {
+                let id = target_id.ok_or_else(|| {
+                    bad("bad-param", "backward/forward slice needs `function` or `address`")
+                })?;
+                let mut worker = self.resident.worker();
+                fd_slice::slice_function(self.session(), id, &mut worker, &opts)
+                    .map_err(|e| failed("slice", e))?
+            }
+        };
+        Self::compact_report_json(&report.to_json())
+    }
+
+    fn op_trace(&self, params: &Params<'_>) -> Result<String, OpError> {
+        let mode = params.str("mode")?.ok_or_else(|| bad("bad-param", "`trace` needs `mode`"))?;
+        let session = self.session();
+        let image_base = session.image().image_base();
+        let mod_hint = Path::new(&self.file).file_name().and_then(|s| s.to_str());
+        let project_dir = self.dir.as_path();
+
+        match mode {
+            "import" => {
+                let path_s = params
+                    .str("trace")?
+                    .or(params.str("trace_a")?)
+                    .ok_or_else(|| bad("bad-param", "trace `import` needs `trace` file path"))?;
+                let mut trace = fd_trace::load_trace(Path::new(path_s), image_base, mod_hint)
+                    .map_err(|e| bad("bad-input", e))?;
+                if let Some(label) = params.str("name")? {
+                    trace.name = label.to_string();
+                }
+                let report = fd_trace::import_trace(session, &mut trace, Some(project_dir))
+                    .map_err(|e| failed("trace", e))?;
+                Self::compact_report_json(&report.to_json())
+            }
+            "diff" => {
+                let path_a = params
+                    .str("trace_a")?
+                    .ok_or_else(|| bad("bad-param", "trace `diff` needs `trace_a`"))?;
+                let path_b = params
+                    .str("trace_b")?
+                    .ok_or_else(|| bad("bad-param", "trace `diff` needs `trace_b`"))?;
+                let trace_a = fd_trace::load_saved_or_file(path_a, Some(project_dir), image_base, mod_hint)
+                    .map_err(|e| bad("bad-input", e))?;
+                let trace_b = fd_trace::load_saved_or_file(path_b, Some(project_dir), image_base, mod_hint)
+                    .map_err(|e| bad("bad-input", e))?;
+                let report = fd_trace::diff_traces(session, &trace_a, &trace_b);
+                Self::compact_report_json(&report.to_json())
+            }
+            "annotate" => {
+                let path_a = params
+                    .str("trace")?
+                    .or(params.str("trace_a")?)
+                    .ok_or_else(|| bad("bad-param", "trace `annotate` needs `trace` or `trace_a`"))?;
+                let trace_a = fd_trace::load_saved_or_file(path_a, Some(project_dir), image_base, mod_hint)
+                    .map_err(|e| bad("bad-input", e))?;
+                let trace_b = match params.str("trace_b")? {
+                    Some(pb) => Some(
+                        fd_trace::load_saved_or_file(pb, Some(project_dir), image_base, mod_hint)
+                            .map_err(|e| bad("bad-input", e))?,
+                    ),
+                    None => None,
+                };
+                let id = self.select(params)?;
+                let func_va = session.program().function(id).entry().0;
+                let mut worker = self.resident.worker();
+                let rendered = self.resident.render(id, &mut worker, TextOptions { addresses: true });
+                let annotated = fd_trace::annotate_c_text(&rendered.text, func_va, &trace_a, trace_b.as_ref());
+                let mut j = JsonWriter::compact();
+                j.begin_object();
+                j.str_field("function", &session.plain_name(id));
+                j.str_field("address", &format!("{func_va:#x}"));
+                j.str_field("trace_a", &trace_a.name);
+                if let Some(tb) = &trace_b {
+                    j.str_field("trace_b", &tb.name);
+                }
+                j.str_field("text", &annotated);
+                j.end_object();
+                Ok(j.into_line())
+            }
+            other => Err(bad("bad-param", format!("`mode`: expected import, diff, or annotate, got `{other}`"))),
+        }
+    }
+
+    fn op_extract(&self, params: &Params<'_>) -> Result<String, OpError> {
+        let id = self.select(params)?;
+        let opts = fd_extract::ExtractOptions {
+            max_depth: params.uint("depth")?.unwrap_or(3).clamp(0, 8) as usize,
+            max_functions: params.uint("max_functions")?.unwrap_or(16).clamp(1, 64) as usize,
+            verify: params.flag("verify", true)?,
+            verify_vectors: params.uint("vectors")?.unwrap_or(64).clamp(1, 512) as u32,
+            compile_check: params.flag("compile_check", false)?,
+        };
+        let report = fd_extract::extract_function(self.session(), id, &opts)
+            .map_err(|e| failed("extract", e))?;
+        Self::compact_report_json(&report.to_json())
+    }
+
+    fn op_migrate(&mut self, params: &Params<'_>) -> Result<String, OpError> {
+        let old_bin = params
+            .str("old_binary")?
+            .ok_or_else(|| bad("bad-param", "`migrate` needs `old_binary`"))?;
+        let old_path = Path::new(old_bin);
+        let new_path = Path::new(&self.file);
+        let old_proj = match params.str("old_project")? {
+            Some(d) => PathBuf::from(d),
+            None => fd_project::default_dir(old_path),
+        };
+        let new_proj = self.dir.clone();
+        let mut opts_old = self.session().options().clone();
+        opts_old.project = None;
+        opts_old.project_dir = None;
+        opts_old.keep_names = false;
+        let old_session = fd_pipeline::open(old_path, &opts_old)
+            .map_err(|e| bad("bad-input", format!("cannot open `{old_bin}`: {e}")))?;
+
+        let dry_run = params.flag("dry_run", false)?;
+        let force_overwrite = params.flag("force", false)?;
+        let mopts = fd_migrate::MigrateOptions {
+            dry_run,
+            min_confidence: 0.70,
+            force_overwrite,
+        };
+        let report = fd_migrate::migrate_project(
+            &old_session,
+            self.session(),
+            old_path,
+            new_path,
+            &old_proj,
+            &new_proj,
+            &mopts,
+        )
+        .map_err(|e| failed("migrate", e))?;
+        if !dry_run {
+            let _ = self.refresh();
+        }
+        Self::compact_report_json(&report.to_json())
+    }
+
+    fn op_sig_info(&self, params: &Params<'_>) -> Result<String, OpError> {
+        let target = params.str("path")?.unwrap_or(&self.file);
+        let report = fd_sig::inspect_file(Path::new(target))
+            .map_err(|e| bad("bad-input", format!("cannot inspect `{target}`: {e}")))?;
+        Self::compact_report_json(&report.to_json())
     }
 
     /// The response line to one request object.

@@ -1,0 +1,17 @@
+[package]
+name = "fd-slice"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Static SSA program slicing and inter-procedural dataflow analysis for fast-decomp"
+
+[lints]
+workspace = true
+
+[dependencies]
+fd-core.workspace = true
+fd-discover.workspace = true
+fd-ir.workspace = true
+fd-pipeline.workspace = true
+rustc-hash.workspace = true

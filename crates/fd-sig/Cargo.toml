@@ -1,0 +1,14 @@
+[package]
+name = "fd-sig"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Read-only cross-platform code-signature and binary hardening inspector for fast-decomp"
+
+[lints]
+workspace = true
+
+[dependencies]
+fd-pipeline.workspace = true
+fd-project.workspace = true

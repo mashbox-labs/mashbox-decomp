@@ -32,6 +32,12 @@ fd-pipeline = { path = "crates/fd-pipeline", default-features = false }
 fd-names = { path = "crates/fd-names" }
 fd-project = { path = "crates/fd-project" }
 fd-diff = { path = "crates/fd-diff" }
+fd-deobf = { path = "crates/fd-deobf" }
+fd-slice = { path = "crates/fd-slice" }
+fd-trace = { path = "crates/fd-trace" }
+fd-extract = { path = "crates/fd-extract" }
+fd-migrate = { path = "crates/fd-migrate" }
+fd-sig = { path = "crates/fd-sig" }
 fd-containers = { path = "crates/fd-containers" }
 fd-testkit = { path = "crates/fd-testkit" }
 iced-x86 = { version = "=1.22.0", default-features = false, features = ["std"] }

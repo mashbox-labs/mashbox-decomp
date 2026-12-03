@@ -1,8 +1,8 @@
 # mashbox-decomp
 
-A static decompiler and reverse-engineering toolkit written in Rust for x86-64 and AArch64 (Apple Silicon) binaries, kernel drivers, and GPU firmware containers. It turns PE, ELF, Mach-O, Linux `.ko` (including `.ko.zst` and `.ko.xz`), and Windows `.sys` images into C-like pseudocode, with a resident JSON session and a 7-tool MCP server for coding agents.
+A static decompiler and reverse-engineering toolkit written in Rust for x86-64 and AArch64 (Apple Silicon) binaries, kernel drivers, and GPU firmware containers. It turns PE, ELF, Mach-O, Linux `.ko` (including `.ko.zst` and `.ko.xz`), and Windows `.sys` images into C-like pseudocode, with a resident JSON session and one 8-tool MCP server (`<= 1,100` schema tokens) for coding agents.
 
-`mashbox-decomp` is a soft fork of [DimitriFourny/fast-decomp](https://github.com/DimitriFourny/fast-decomp) (MIT license), extending the core decompiler for kernel drivers, AArch64/Mach-O, hardware/MMIO navigation, multi-layer call-tree decompilation, binary diffing, GPU container inspection, and C register header ingestion while staying close to upstream for clean rebases.
+`mashbox-decomp` is a soft fork of [DimitriFourny/fast-decomp](https://github.com/DimitriFourny/fast-decomp) (MIT license), extending the core decompiler for kernel drivers, AArch64/Mach-O, hardware/MMIO navigation, multi-layer call-tree decompilation, binary diffing, GPU container inspection, verified IR deobfuscation, static SSA dataflow slicing, dynamic trace diffing, oracle-verified C11 extraction, patch-day project migration, read-only code-signature/hardening inspection, and C register header ingestion while staying close to upstream for clean rebases.
 
 ## Quick start
 
@@ -53,21 +53,24 @@ int32_t nv_probe_regs(void *a1, uint32_t a2)
 - **Hardware and driver search:** `hw-scan` maps MMIO/PCI/DMA/IRQ/IOCTL/firmware API touchpoints, base+displacement register clusters, IOCTL dispatchers, and pointer/PCI-ID tables. `search-const` searches decoded instructions for exact constants or BAR address ranges. `search-bytes` runs masked IDA/Ghidra-style hex pattern scans (`48 8b ?? ?? 00`). `read-mem` inspects mapped memory as hex, integers, resolved 64-bit pointers, ASCII, or UTF-16.
 - **Binary diff and GPU/firmware containers:** `diff` compares two binaries by function name, code hash, and structural/semantic features (constants, MMIO, strings, callees) and prints per-function unified C diffs. `container` inspects and extracts CUDA fatbins/cubins/PTX, AMDGPU/HSACO and Clang offload bundles, PCI Option ROMs, and NVIDIA VBIOS BIT tables.
 - **C register header importer:** `annotate FILE defs --header` / `--dir` parses C `#define` directives (hex/octal/binary/4CC literals, integer suffixes and casts, `BIT`/`NVBIT`/`GENMASK`, line continuations, cross-header constant folding), stores them in `<binary>.fdproj/defs.jsonl`, and annotates matching constants and `switch` cases inline as `/* NAME */` (skipping `0..15` by default).
-- **Persistent projects and self-checking:** Renames, prototypes, C structs/enums (`types.h`), line comments, and register defs live in `<binary>.fdproj/` and apply to every CLI command and resident session. `selfcheck` verifies IR invariants and compares lifted IR, optimized IR, and emitted AST traces on random inputs.
+- **Verified deobfuscation, SSA slicing, and dynamic traces:** `deobf` simplifies MBA arithmetic (verified bit-for-bit across 128 corner and random input vectors), flags opaque branches and CFF dispatchers, emulates bounded stack/XOR/rolling-key string decryptors, and resolves 343 Win32/NT/POSIX API hashes (`ror13`, `djb2`, `fnv1a_32`, `crc32`, `sdbm`). `slice` runs intra-procedural backward/forward SSA slicing and inter-procedural source-to-sink dataflow with dominating upper-bound guard detection. `trace` imports DynamoRIO `drcov` v2 or JSON execution traces into `<binary>.fdproj/traces/`, computes differential coverage between two runs, and overlays observed indirect-call targets inline onto decompiled C.
+- **Oracle-verified extraction, patch-day migration, and signature inspection:** `extract` emits a target function and its local callees as standalone compilable C11 verified against the IR/AST oracle. `migrate` ports an existing `.fdproj/` (renames, signatures, `types.h`, `defs.jsonl`, comments) from an older build onto a newer build using semantic matching and flags modified functions in `review_needed`. `sig-info` inspects PE Authenticode/checksum/CFG/HVCI flags, Linux `.ko` module signatures and `.modinfo`/RELRO/NX/PIE, and macOS Mach-O `LC_CODE_SIGNATURE` Team ID, CDHash, and entitlements (read-only).
+- **Persistent projects, type packs, and self-checking:** Renames, prototypes, C structs/enums (`types.h` plus curated `presets/types/{wdk,linux,posix_net}.h` packs), line comments, and register defs live in `<binary>.fdproj/` and apply to every CLI command and resident session. `selfcheck` verifies IR invariants and compares lifted IR, optimized IR, and emitted AST traces on random inputs.
 
-## 7-tool MCP server for agents
+## 8-tool MCP server for agents
 
-`extras/mashbox-decomp-mcp/server.py` is a zero-dependency Python 3 stdio MCP server (protocol revisions `2024-11-05` through `2026-07-28`) that manages an LRU pool of up to 3 resident `fast-decomp serve` workers. The complete `tools/list` schema is 3,680 bytes (about 920 tokens) across 7 tools:
+`extras/mashbox-decomp-mcp/server.py` is a zero-dependency Python 3 stdio MCP server (protocol revisions `2024-11-05` through `2026-07-28`) that manages an LRU pool of up to 3 resident `fast-decomp serve` workers (default 4 threads per worker, capped by `FAST_DECOMP_MAX_JOBS`, with automatic idle reaping). The complete `tools/list` schema fits under 1,100 tokens across 8 tools:
 
 | Tool | Role |
 | --- | --- |
 | `md_open` | Open or switch a binary in the 3-slot LRU worker pool; returns binary metadata and hints. |
 | `md_decompile` | Decompile one function (`depth=0`) with facts and inline register defs, or a multi-layer call tree (`depth=1..5`). |
 | `md_disasm` | Disassemble a function window by name or hex address. |
-| `md_query` | Unified read-only index: `info`, `functions`, `strings`, `xrefs`, `callers`, `callees`, `common_refs`, `globals`, `classes`, `vtables`, `class`, `defs`, `hot_trees`, `call_path`. |
-| `md_hw` | Hardware and container RE: `hw_scan`, `search_const`, `search_bytes`, `read_mem`, `inspect_container`. |
-| `md_annotate` | Persistent `.fdproj` edits: `project_init`, `import_defs`, `types`, `rename`, `sig`, `comment`, `changes_since`, `project_status`. |
+| `md_query` | Unified read-only index: `info`, `functions`, `strings`, `xrefs`, `callers`, `callees`, `common_refs`, `globals`, `classes`, `vtables`, `class`, `defs`, `hot_trees`, `call_path`, `surface`, `cross_refs`. |
+| `md_hw` | Hardware, container, and signature RE: `hw_scan`, `search_const`, `search_bytes`, `read_mem`, `inspect_container`, `sig_info`. |
+| `md_annotate` | Persistent `.fdproj` edits and rebase: `project_init`, `load_pack`, `import_defs`, `types`, `field`, `rename`, `sig`, `comment`, `changes_since`, `project_status`, `migrate`. |
 | `md_diff` | Two-binary structural/semantic diff or per-function unified C diff. |
+| `md_analyze` | Resident IR and trace passes: `deobf`, `slice`, `trace`, and `extract` (standalone verified C11). |
 
 ### Install the MCP server
 
@@ -169,6 +172,7 @@ FAST_DECOMP_BIN=./target/release/fast-decomp python3 extras/bench/bench_vs_ghidr
 ## Documentation
 
 - [`docs/README.md`](docs/README.md): full index of guides, CLI/protocol references, and compiler/pipeline internals.
+- [`docs/AGENTS-WORKFLOW.md`](docs/AGENTS-WORKFLOW.md) and [`docs/MCP-REFERENCE.md`](docs/MCP-REFERENCE.md): end-to-end agent recipes, 8-tool MCP schema reference, CLI flags, and type packs.
 - [`docs/reference/CLI.md`](docs/reference/CLI.md), [`docs/reference/SERVE.md`](docs/reference/SERVE.md), [`docs/reference/PROJECT.md`](docs/reference/PROJECT.md): command line, resident JSON protocol, and `.fdproj` project format.
 - [`AGENTS.md`](AGENTS.md): build, test, MCP wiring, and contribution guide for coding agents.
 - [`extras/skill/SKILL.md`](extras/skill/SKILL.md): compact 4-step reverse-engineering workflow for agents.

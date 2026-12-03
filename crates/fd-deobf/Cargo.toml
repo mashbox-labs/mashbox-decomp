@@ -1,0 +1,19 @@
+[package]
+name = "fd-deobf"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Verified IR-level deobfuscation, MBA simplification, string decryption, and API hash resolution"
+
+[lints]
+workspace = true
+
+[dependencies]
+fd-core.workspace = true
+fd-discover.workspace = true
+fd-image.workspace = true
+fd-ir.workspace = true
+fd-opt.workspace = true
+fd-pipeline.workspace = true
+rustc-hash.workspace = true
