@@ -405,6 +405,23 @@ impl fd_emit::Names for EmitNames<'_> {
                 }
             }
         };
+        // Split packed non-NUL-terminated string blobs (e.g. Rust `&str` literals) when this
+        // function also references an interior address within the same run.
+        let end = va.0 + text.len() as u64;
+        let next_idx = self.uses.partition_point(|u| u.va <= va.0);
+        let interior: Vec<u64> =
+            self.uses[next_idx..].iter().take_while(|u| u.va < end).map(|u| u.va).collect();
+        let text = if let Some(&next_va) = interior.first() {
+            let span = (next_va - va.0) as usize;
+            let prev_is_space = span > 0 && text[span - 1].is_ascii_whitespace();
+            if span >= fd_data::strings::MIN_REFERENCED as usize && (interior.len() >= 2 || !prev_is_space) {
+                &text[..span]
+            } else {
+                text
+            }
+        } else {
+            text
+        };
         (!fd_data::index::used_as_table(self.uses, va.0, text.len(), fd_data::Encoding::Utf8)).then_some(text)
     }
 

@@ -180,6 +180,7 @@ TOOLS: list[dict[str, Any]] = [
                         "call_path",
                         "surface",
                         "cross_refs",
+                        "provenance",
                     ],
                 },
                 "query": {"type": "string"},
@@ -370,7 +371,10 @@ class ServeWorker:
         self.supported_ops: set[str] | None = None
         self.last_token: int = 0
         self.last_used: float = time.monotonic()
+        self.reuse_count: int = 0
+        self.cold_open_ms: float | None = None
 
+        t0 = time.monotonic()
         fd_bin = _find_binary()
         cmd = [fd_bin, "serve", binary_path, "--jobs", str(jobs)]
         if project_dir:
@@ -388,6 +392,7 @@ class ServeWorker:
         )
         try:
             self.cached_info = self.call("info")
+            self.cold_open_ms = (time.monotonic() - t0) * 1000.0
         except Exception:
             self.close()
             raise
@@ -553,6 +558,7 @@ class WorkerPool:
         if existing is not None:
             if existing.alive() and existing.matches_disk() and (jobs is None or existing.jobs == j):
                 existing.last_used = time.monotonic()
+                existing.reuse_count += 1
                 self._workers.move_to_end(key)
                 self._active_key = key
                 return existing, True
@@ -610,6 +616,78 @@ def _driver_hint(path: str, info: dict[str, Any]) -> str | None:
     return None
 
 
+_CONTAINER_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("rust::Vec", re.compile(r"alloc::vec::Vec|raw_vec::RawVec|vec::from_elem", re.IGNORECASE)),
+    ("rust::String", re.compile(r"alloc::string::String|str::from_utf8|core::fmt::Write", re.IGNORECASE)),
+    ("rust::HashMap", re.compile(r"hashbrown::|std::collections::hash::map", re.IGNORECASE)),
+    ("rust::Result/Option", re.compile(r"core::result::unwrap_failed|core::option::expect_failed|core::panicking", re.IGNORECASE)),
+    ("rust::Arc/Rc", re.compile(r"alloc::sync::Arc|alloc::rc::Rc", re.IGNORECASE)),
+    ("serde", re.compile(r"serde::|serde_json::", re.IGNORECASE)),
+    ("tokio::async", re.compile(r"tokio::|core::task::poll", re.IGNORECASE)),
+    ("tauri::ipc", re.compile(r"tauri::|wry::|ipc_handler|__TAURI__", re.IGNORECASE)),
+    ("std::string", re.compile(r"std::(?:__1::|__cxx11::)?basic_string", re.IGNORECASE)),
+    ("std::vector", re.compile(r"std::(?:__1::)?vector<", re.IGNORECASE)),
+    ("std::map/unordered_map", re.compile(r"std::(?:__1::)?(?:unordered_)?map<", re.IGNORECASE)),
+)
+_CAMEL_BOUNDARY_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
+_IDENT_TOKEN_RE = re.compile(r"[A-Za-z][A-Za-z0-9_.:-]{3,63}")
+
+
+def _to_snake_ident(raw: str) -> str:
+    s = raw.strip().rsplit(".", 1)[-1].rsplit("::", 1)[-1].rsplit("/", 1)[-1]
+    s = _CAMEL_BOUNDARY_RE.sub("_", s)
+    s = re.sub(r"[^A-Za-z0-9]+", "_", s).strip("_").lower()
+    if len(s) > 48:
+        s = s[:48].rstrip("_")
+    return s
+
+
+def _infer_semantic_hints(
+    name: str,
+    callees: Any,
+    strings: Any,
+    text: str,
+) -> tuple[str | None, list[str]]:
+    """Infer a suggested semantic name (for unnamed `sub_*`) and Rust/C++ container hints."""
+    callee_names = [
+        str(c.get("name") or c.get("c_name") or "")
+        for c in (callees or [])
+        if isinstance(c, dict)
+    ]
+    str_texts = [
+        str(s.get("text") or "").strip()
+        for s in (strings or [])
+        if isinstance(s, dict)
+    ]
+    haystack = "\n".join(callee_names) + "\n" + "\n".join(str_texts[:12])
+    containers: list[str] = []
+    for label, pat in _CONTAINER_PATTERNS:
+        if pat.search(haystack) or pat.search(text[:4000]):
+            containers.append(label)
+
+    suggested: str | None = None
+    if name.startswith("sub_"):
+        # Prefer distinctive dotted/PascalCase/snake_case error or domain strings.
+        for s in str_texts:
+            if not (6 <= len(s) <= 80) or " " in s or s.startswith("http"):
+                continue
+            if "." in s or "::" in s or "_" in s or any(ch.isupper() for ch in s[1:]):
+                cand = _to_snake_ident(s)
+                if len(cand) >= 4 and not cand.startswith("sub_"):
+                    suggested = cand
+                    break
+        if suggested is None:
+            for cname in callee_names:
+                if cname and not cname.startswith("sub_") and not cname.startswith("__"):
+                    m = _IDENT_TOKEN_RE.search(cname)
+                    if m:
+                        cand = _to_snake_ident(m.group(0))
+                        if len(cand) >= 4:
+                            suggested = f"calls_{cand}"
+                            break
+    return suggested, containers
+
+
 def _format_decompile_response(res: dict[str, Any], target: str, token: int) -> str:
     parts: list[str] = []
     meta_bits: list[str] = []
@@ -644,10 +722,15 @@ def _format_decompile_response(res: dict[str, Any], target: str, token: int) -> 
         s_preview = ", ".join(json.dumps(s.get("text", "")[:48]) for s in strings[:5] if isinstance(s, dict))
         more = f" (+{len(strings) - 5})" if len(strings) > 5 else ""
         meta_bits.append(f"strings({len(strings)}): {s_preview}{more}")
+    text = res.get("text", "")
+    suggested, containers = _infer_semantic_hints(str(name), callees, strings, text)
+    if suggested:
+        meta_bits.append(f"suggested_name={suggested}")
+    if containers:
+        meta_bits.append(f"types=[{', '.join(containers[:6])}]")
     if meta_bits:
         parts.append("/* " + " | ".join(meta_bits) + " */")
 
-    text = res.get("text", "")
     parts.append(text)
     if res.get("truncated"):
         nxt = res.get("next_offset")
@@ -689,11 +772,24 @@ def _handle_open(pool: WorkerPool, args: dict[str, Any]) -> str:
     if project is not None and not isinstance(project, str):
         raise ValueError("`project` must be a string path to a .fdproj directory")
     jobs = args.get("jobs")
+    t0 = time.monotonic()
     worker, reused = pool.open(path, project=project, jobs=jobs)
     info = worker.call("info") if not reused or worker.cached_info is None else worker.cached_info
     worker.cached_info = info
+    elapsed_ms = (time.monotonic() - t0) * 1000.0
+    cold_ms = worker.cold_open_ms if worker.cold_open_ms is not None else elapsed_ms
     out: dict[str, Any] = {
         "reused": reused,
+        "cache": {
+            "status": "warm_hit" if reused else "cold_open",
+            "reused": reused,
+            "reuse_count": worker.reuse_count,
+            "cold_open_ms": round(cold_ms, 1),
+            "warm_ms": round(elapsed_ms, 1) if reused else None,
+            "elapsed_ms": round(elapsed_ms, 1),
+            "open_seconds": info.get("open_seconds"),
+            "resident_mb": info.get("resident_mb"),
+        },
         "path": worker.binary_path,
         "pool": pool.open_paths(),
         "info": info,
@@ -792,9 +888,27 @@ def _handle_query(pool: WorkerPool, args: dict[str, Any]) -> str:
         return p
 
     if action == "info":
+        t0 = time.monotonic()
         res = worker.call("info")
+        elapsed_ms = (time.monotonic() - t0) * 1000.0
         worker.cached_info = res
-        return json.dumps({"path": worker.binary_path, "pool": pool.open_paths(), "info": res}, indent=2)
+        return json.dumps(
+            {
+                "path": worker.binary_path,
+                "cache": {
+                    "status": "warm_hit",
+                    "reused": True,
+                    "reuse_count": worker.reuse_count,
+                    "cold_open_ms": round(worker.cold_open_ms, 1) if worker.cold_open_ms is not None else None,
+                    "warm_ms": round(elapsed_ms, 1),
+                    "open_seconds": res.get("open_seconds"),
+                    "resident_mb": res.get("resident_mb"),
+                },
+                "pool": pool.open_paths(),
+                "info": res,
+            },
+            indent=2,
+        )
 
     if action == "functions":
         p: dict[str, Any] = _with_paging({})
@@ -807,6 +921,8 @@ def _handle_query(pool: WorkerPool, args: dict[str, Any]) -> str:
                 p["flag"] = query.split(":", 1)[1].strip()
             elif query.startswith("source:"):
                 p["source"] = query.split(":", 1)[1].strip()
+            elif _is_hex_addr(query):
+                p["address"] = query
             else:
                 p["name"] = query
         return json.dumps(worker.call("functions", p), indent=2)
@@ -912,6 +1028,9 @@ def _handle_query(pool: WorkerPool, args: dict[str, Any]) -> str:
                     "Fallback: use md_query(action='callees', query=from, depth=4) and md_query(action='callers', query=to, depth=4).",
                 )
             raise
+
+    if action == "provenance":
+        return json.dumps(_extract_js_provenance(worker, query=query, limit=limit), indent=2)
 
     if action == "xrefs":
         if not query:
@@ -1408,6 +1527,183 @@ def _is_env_var_candidate(text: str) -> bool:
         return False
     parts = text.split("_")
     return len(parts) >= 2 and not all(p.isdigit() for p in parts[1:])
+
+
+def _extract_js_provenance(
+    worker: ServeWorker,
+    query: str = "",
+    limit: int = 30,
+) -> dict[str, Any]:
+    """Trace embedded JS/WebView command invocations to native handlers and ACL/auth checks."""
+    js_invoke_re = re.compile(
+        r"""(?:__TAURI__(?:\.[A-Za-z0-9_]+)*\.invoke|ipcRenderer\.invoke|invoke|postMessage|callHandler)\s*\(\s*['"]([A-Za-z0-9_.:|/-]{2,96})['"]"""
+    )
+    plugin_cmd_re = re.compile(r"""plugin:([A-Za-z0-9_-]{2,48})\|([A-Za-z0-9_.:/-]{2,64})""")
+    acl_re = re.compile(
+        r"""(?:acl|permission|allow|deny|scope|capability|auth|policy|guard|verify|check_access|subresource|hook)""",
+        re.IGNORECASE,
+    )
+
+    q = query.strip()
+    q_low = q.lower()
+    strings = _fetch_strings_paged(worker, max_total=2500)
+
+    # 1. Discover embedded JS command sites and native string xrefs.
+    js_sites: dict[str, list[dict[str, str]]] = {}
+    native_by_cmd: dict[str, list[dict[str, Any]]] = {}
+    acl_strings: list[dict[str, Any]] = []
+
+    for row in strings:
+        text = _unquote_string_text(str(row.get("text", ""))).strip()
+        if not text:
+            continue
+        addr = str(row.get("address", ""))
+        funcs = _parse_func_list(row.get("functions", ""))
+
+        if acl_re.search(text) and funcs:
+            acl_strings.append({"address": addr, "text": text[:140], "functions": funcs})
+
+        for m in js_invoke_re.finditer(text):
+            cmd = m.group(1)
+            js_sites.setdefault(cmd, []).append({"address": addr, "snippet": text[:160]})
+        for m in plugin_cmd_re.finditer(text):
+            cmd = f"plugin:{m.group(1)}|{m.group(2)}"
+            js_sites.setdefault(cmd, []).append({"address": addr, "snippet": text[:160]})
+            if funcs:
+                for fn in funcs:
+                    native_by_cmd.setdefault(cmd, []).append(
+                        {"function": fn, "via": "string_xref", "string_address": addr}
+                    )
+
+    # Also match explicit query even if no JS invoke wrapper was found in the binary.
+    if q and q not in js_sites:
+        js_sites[q] = []
+
+    # 2. Map command names to native handlers via string xrefs and symbol names.
+    cmd_names = list(js_sites.keys())
+    if q_low:
+        cmd_names = [
+            c for c in cmd_names if q_low in c.lower() or any(q_low in s["snippet"].lower() for s in js_sites[c])
+        ]
+    cmd_names = cmd_names[: max(1, min(limit, 60))]
+
+    for row in strings:
+        text = _unquote_string_text(str(row.get("text", ""))).strip()
+        if not text:
+            continue
+        funcs = _parse_func_list(row.get("functions", ""))
+        if not funcs:
+            continue
+        addr = str(row.get("address", ""))
+        for cmd in cmd_names:
+            short_cmd = cmd.split("|", 1)[-1]
+            if text == cmd or text == short_cmd or (len(short_cmd) >= 5 and short_cmd in text and len(text) <= 120):
+                for fn in funcs:
+                    native_by_cmd.setdefault(cmd, []).append(
+                        {"function": fn, "via": "string_xref", "string_address": addr}
+                    )
+
+    # Lookup matching native function symbols for each command.
+    sym_reqs = [
+        {"id": i + 1, "op": "functions", "name": cmd.split("|", 1)[-1], "limit": 6}
+        for i, cmd in enumerate(cmd_names[:25])
+    ]
+    if sym_reqs:
+        try:
+            bres = worker.call("batch", {"requests": sym_reqs})
+            for cmd, sub in zip(cmd_names[:25], bres.get("responses") or []):
+                if sub.get("ok"):
+                    for fn in (sub.get("result") or {}).get("functions") or []:
+                        label = fn.get("name") or fn.get("address")
+                        if label:
+                            native_by_cmd.setdefault(cmd, []).append(
+                                {"function": label, "address": fn.get("address"), "via": "symbol"}
+                            )
+        except Exception:
+            pass
+
+    # 3. For discovered native handlers, check 1-hop callees/callers for ACL/auth checks.
+    handler_targets: list[str] = []
+    seen_targets: set[str] = set()
+    for cmd in cmd_names:
+        for h in native_by_cmd.get(cmd, [])[:4]:
+            tgt = str(h.get("address") or h.get("function") or "").strip()
+            if tgt and tgt not in seen_targets:
+                seen_targets.add(tgt)
+                handler_targets.append(tgt)
+
+    acl_by_handler: dict[str, list[dict[str, Any]]] = {}
+    graph_reqs: list[dict[str, Any]] = []
+    req_meta: list[tuple[str, str]] = []
+    for tgt in handler_targets[:20]:
+        sel = _target_selector(tgt)
+        graph_reqs.append({"id": len(graph_reqs) + 1, "op": "callees", "depth": 2, "limit": 12, **sel})
+        req_meta.append((tgt, "callee"))
+        graph_reqs.append({"id": len(graph_reqs) + 1, "op": "callers", "depth": 1, "limit": 8, **sel})
+        req_meta.append((tgt, "caller"))
+
+    if graph_reqs:
+        try:
+            bres = worker.call("batch", {"requests": graph_reqs})
+            for (tgt, direction), sub in zip(req_meta, bres.get("responses") or []):
+                if not sub.get("ok"):
+                    continue
+                result = sub.get("result") or {}
+                for node in result.get("callees") or result.get("callers") or result.get("functions") or []:
+                    fname = str(node.get("name") or node.get("c_name") or "")
+                    faddr = str(node.get("address") or "")
+                    if fname and acl_re.search(fname):
+                        acl_by_handler.setdefault(tgt, []).append(
+                            {"function": fname, "address": faddr, "relation": direction, "via": "call_graph"}
+                        )
+        except Exception:
+            pass
+
+    # Also attach ACL string xrefs that land directly on a handler.
+    acl_func_map: dict[str, list[dict[str, str]]] = {}
+    for entry in acl_strings:
+        for fn in entry["functions"]:
+            acl_func_map.setdefault(fn, []).append({"address": entry["address"], "text": entry["text"]})
+
+    chains: list[dict[str, Any]] = []
+    for cmd in cmd_names:
+        dedup_handlers: list[dict[str, Any]] = []
+        seen_h: set[str] = set()
+        cmd_acls: list[dict[str, Any]] = []
+        seen_a: set[str] = set()
+        for h in native_by_cmd.get(cmd, []):
+            key = str(h.get("address") or h.get("function") or "")
+            if not key or key in seen_h:
+                continue
+            seen_h.add(key)
+            dedup_handlers.append(h)
+            for a in acl_by_handler.get(key, []):
+                akey = f"{a.get('address')}:{a.get('function')}"
+                if akey not in seen_a:
+                    seen_a.add(akey)
+                    cmd_acls.append(a)
+            for s in acl_func_map.get(str(h.get("function") or ""), []):
+                akey = f"str:{s['address']}"
+                if akey not in seen_a:
+                    seen_a.add(akey)
+                    cmd_acls.append(
+                        {"function": h.get("function"), "string_address": s["address"], "text": s["text"], "via": "acl_string"}
+                    )
+        chains.append(
+            {
+                "command": cmd,
+                "js_sites": js_sites.get(cmd, [])[:8],
+                "native_handlers": dedup_handlers[:8],
+                "acl_checks": cmd_acls[:8],
+            }
+        )
+
+    return {
+        "path": worker.binary_path,
+        "query": q or None,
+        "chains": chains[:limit],
+        "acl_strings_total": len(acl_strings),
+    }
 
 
 def _extract_surface(

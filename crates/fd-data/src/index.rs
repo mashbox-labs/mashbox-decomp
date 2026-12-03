@@ -223,6 +223,9 @@ impl DataIndex {
             true
         });
 
+        referenced.sort_by_key(|s| (s.va, s.encoding));
+        split_adjacent_strings(view, &mut referenced);
+
         // Scanned strings nobody references, where they are plausible text.
         let scanned: Vec<StringEntry> = runs
             .par_iter()
@@ -299,7 +302,54 @@ impl DataIndex {
         let referenced = self.strings.iter().filter(|s| s.referenced).count();
         (referenced, self.strings.len() - referenced)
     }
+}
 
+/// Split concatenated non-NUL-terminated string blobs (such as packed Rust `&str` literals in
+/// `.rdata`/`.rodata`) at interior referenced string boundaries while preserving classic C
+/// suffix-merged strings (e.g. `"hello, world"` + `"world"`).
+pub fn split_adjacent_strings(view: &View<'_>, strings: &mut [StringEntry]) {
+    let mut i = 0;
+    while i < strings.len() {
+        let enc = strings[i].encoding;
+        let end = strings[i].va + u64::from(strings[i].len);
+        // Find all entries with the same encoding that share this exact NUL-terminated end.
+        let mut j = i + 1;
+        while j < strings.len()
+            && strings[j].encoding == enc
+            && strings[j].va < end
+            && strings[j].va + u64::from(strings[j].len) == end
+        {
+            j += 1;
+        }
+        let group_len = j - i;
+        if group_len >= 2 {
+            let unit = u64::from(enc.unit());
+            let min_bytes = u64::from(MIN_REFERENCED) * unit;
+            for k in i..(j - 1) {
+                let va = strings[k].va;
+                let next_va = strings[k + 1].va;
+                let span = next_va.saturating_sub(va);
+                if span < min_bytes {
+                    continue;
+                }
+                let prev_is_space = match enc {
+                    Encoding::Utf8 => {
+                        view.bytes_from(next_va - 1).first().is_some_and(|b| b.is_ascii_whitespace())
+                    }
+                    Encoding::Utf16 => view.bytes_from(next_va - 2).get(..2).is_some_and(|p| {
+                        matches!(u16::from_le_bytes([p[0], p[1]]), 0x09 | 0x0a | 0x0d | 0x20)
+                    }),
+                };
+                if group_len >= 3 || !prev_is_space {
+                    strings[k].len = span as u32;
+                }
+            }
+        }
+        i = j;
+    }
+}
+
+impl DataIndex {
     /// Tables listed, and how many have each kind of evidence.
     pub fn vtable_counts(&self) -> (usize, [usize; Evidence::NAMES.len()]) {
         let mut by = [0; Evidence::NAMES.len()];
@@ -525,5 +575,24 @@ mod tests {
         let data = view(b"", b"writable\0");
         let statics = Statics::build(&data);
         assert_eq!(statics.string_literal(&data, 0x3000), None, "writable data can change");
+    }
+
+    #[test]
+    fn splits_concatenated_rust_strings_but_keeps_c_suffixes() {
+        let packed = b"AlphaErrorBetaErrorGammaError\0hello, world\0";
+        let v = view(packed, &[0u8; 8]);
+        let mut entries = vec![
+            StringEntry { va: 0x2000, len: 29, encoding: Encoding::Utf8, referenced: true, writable: false },
+            StringEntry { va: 0x200a, len: 19, encoding: Encoding::Utf8, referenced: true, writable: false },
+            StringEntry { va: 0x2013, len: 10, encoding: Encoding::Utf8, referenced: true, writable: false },
+            StringEntry { va: 0x201e, len: 12, encoding: Encoding::Utf8, referenced: true, writable: false },
+            StringEntry { va: 0x2025, len: 5, encoding: Encoding::Utf8, referenced: true, writable: false },
+        ];
+        split_adjacent_strings(&v, &mut entries);
+        assert_eq!(entries[0].len, 10, "AlphaError");
+        assert_eq!(entries[1].len, 9, "BetaError");
+        assert_eq!(entries[2].len, 10, "GammaError");
+        assert_eq!(entries[3].len, 12, "hello, world preserved");
+        assert_eq!(entries[4].len, 5, "world suffix preserved");
     }
 }

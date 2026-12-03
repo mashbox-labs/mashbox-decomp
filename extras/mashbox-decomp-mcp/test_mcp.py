@@ -400,6 +400,26 @@ def run_tests() -> None:
             )
             assert mig_res.get("dry_run") is True and mig_res.get("migrated_count", 0) >= 1, mig_res
 
+            # 9b. Exact 0x address query in functions, cache/timing status, and provenance action
+            opened1_warm = json.loads(client.call_tool("md_open", {"path": str(bin_v1)}))
+            assert opened1_warm.get("reused") is True, opened1_warm
+            assert opened1_warm.get("cache", {}).get("status") == "warm_hit", opened1_warm
+            assert opened1_warm["cache"].get("cold_open_ms") is not None, opened1_warm
+            assert opened1_warm["cache"].get("warm_ms") is not None, opened1_warm
+
+            fn_by_name = json.loads(
+                client.call_tool("md_query", {"action": "functions", "query": "nv_probe_regs", "path": str(bin_v1)})
+            )
+            assert fn_by_name["functions"], fn_by_name
+            probe_addr = fn_by_name["functions"][0]["address"]
+            fn_by_addr = json.loads(
+                client.call_tool("md_query", {"action": "functions", "query": probe_addr, "path": str(bin_v1)})
+            )
+            assert len(fn_by_addr["functions"]) == 1 and fn_by_addr["functions"][0]["address"] == probe_addr, fn_by_addr
+
+            prov = json.loads(client.call_tool("md_query", {"action": "provenance", "path": str(bin_v1)}))
+            assert "chains" in prov and "acl_strings_total" in prov, prov
+
             # 10. LRU eviction (max_workers=2): opening bin_v3 evicts oldest worker cleanly
             opened3 = json.loads(client.call_tool("md_open", {"path": str(bin_v3)}))
             assert len(opened3["pool"]) <= 2

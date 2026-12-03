@@ -89,6 +89,7 @@ pub(crate) const OPS: &[Op] = &[
         name: "functions",
         about: "Functions by address, with name, C name, demangled name, name source, source file, flags and caller count. Filters combine: name (substring of any name form), regex (on any name form), source (source file substring), class (functions holding a slot of, or constructing/destroying, classes whose name contains it), flag. Paged.",
         params: &[
+            p("address", Kind::Address, "keep the function starting at or containing this address"),
             p("name", Kind::Str, "keep names containing this, in any form, ignoring case"),
             p(
                 "regex",
@@ -378,7 +379,11 @@ pub(crate) const OPS: &[Op] = &[
             p("mba", Kind::Bool, "enable verified MBA simplification (default true)"),
             p("opaque", Kind::Bool, "enable opaque predicate detection (default true)"),
             p("cff", Kind::Bool, "enable CFF dispatcher detection (default true)"),
-            p("emu_strings", Kind::Bool, "enable bounded string decryptor & stack-string recovery (default true)"),
+            p(
+                "emu_strings",
+                Kind::Bool,
+                "enable bounded string decryptor & stack-string recovery (default true)",
+            ),
             p("resolve_hashes", Kind::Bool, "enable API hash resolution (default true)"),
         ],
     },
@@ -420,15 +425,27 @@ pub(crate) const OPS: &[Op] = &[
             p("max_functions", Kind::Int, "max extracted functions (default 16)"),
             p("verify", Kind::Bool, "verify via IR/AST oracle (default true)"),
             p("vectors", Kind::Int, "verification vector count (default 64)"),
-            p("compile_check", Kind::Bool, "run `cc -std=c11 -fsyntax-only` check if available (default false)"),
+            p(
+                "compile_check",
+                Kind::Bool,
+                "run `cc -std=c11 -fsyntax-only` check if available (default false)",
+            ),
         ],
     },
     Op {
         name: "migrate",
         about: "Port an existing `.fdproj/` from `old_binary` onto the currently open binary using semantic matching, reloading the session project unless `dry_run` is true.",
         params: &[
-            req("old_binary", Kind::Str, "path to the previous binary build whose `.fdproj/` should be migrated"),
-            p("old_project", Kind::Str, "optional path to old `.fdproj/` directory (default `<old_binary>.fdproj`)"),
+            req(
+                "old_binary",
+                Kind::Str,
+                "path to the previous binary build whose `.fdproj/` should be migrated",
+            ),
+            p(
+                "old_project",
+                Kind::Str,
+                "optional path to old `.fdproj/` directory (default `<old_binary>.fdproj`)",
+            ),
             p("dry_run", Kind::Bool, "preview migration without writing to disk (default false)"),
             p("force", Kind::Bool, "overwrite existing target `.fdproj/` (default false)"),
         ],
@@ -974,7 +991,15 @@ impl Server {
 
     fn functions(&self, j: &mut JsonWriter, params: &Params<'_>) -> Result<(), OpError> {
         let session = self.session();
+        let address = params.address("address")?;
         let name = params.str("name")?.map(str::to_lowercase);
+        let addr_from_name = if address.is_none() {
+            name.as_deref().filter(|s| s.starts_with("0x")).and_then(crate::parse_number)
+        } else {
+            None
+        };
+        let target_va = address.or(addr_from_name);
+        let target_func = target_va.and_then(|va| session.select(Selector::Address(Va(va))).ok());
         let re = params.str("regex")?.map(regex).transpose()?;
         let from_source = params.str("source")?.map(|s| fd_pipeline::functions_from_source(session, s));
         let class_ids = params.str("class")?.map(|c| fd_pipeline::matching_classes(session, Some(c)));
@@ -983,7 +1008,13 @@ impl Server {
         let classes = session.class_index();
         let named = name.as_ref().map(|n| self.names_containing(n));
         let keep = |id: FuncId| {
-            named.as_ref().is_none_or(|ids| ids.binary_search(&id.index()).is_ok())
+            let addr_ok = if address.is_some() { target_func == Some(id) } else { true };
+            let name_ok = named.as_ref().is_none_or(|ids| {
+                ids.binary_search(&id.index()).is_ok()
+                    || (addr_from_name.is_some() && target_func == Some(id))
+            });
+            addr_ok
+                && name_ok
                 && re.as_ref().is_none_or(|re| {
                     re.is_match(&names.function(id).to_string())
                         || names.function_name(id).forms.is_some_and(|n| {
@@ -1955,8 +1986,8 @@ impl Server {
     }
 
     fn compact_report_json(raw: &str) -> Result<String, OpError> {
-        let parsed = pjson::parse(raw)
-            .map_err(|e| failed("internal", format!("invalid report JSON: {e:?}")))?;
+        let parsed =
+            pjson::parse(raw).map_err(|e| failed("internal", format!("invalid report JSON: {e:?}")))?;
         let mut out = String::with_capacity(raw.len());
         pjson::write(&mut out, &parsed);
         Ok(out)
@@ -2007,7 +2038,9 @@ impl Server {
         let split_csv = |key: &str| -> Result<Vec<String>, OpError> {
             Ok(match params.str(key)? {
                 None => Vec::new(),
-                Some(s) => s.split(',').map(str::trim).filter(|x| !x.is_empty()).map(str::to_string).collect(),
+                Some(s) => {
+                    s.split(',').map(str::trim).filter(|x| !x.is_empty()).map(str::to_string).collect()
+                }
             })
         };
         let opts = fd_slice::SliceOptions {
@@ -2059,12 +2092,10 @@ impl Server {
                 Self::compact_report_json(&report.to_json())
             }
             "diff" => {
-                let path_a = params
-                    .str("trace_a")?
-                    .ok_or_else(|| bad("bad-param", "trace `diff` needs `trace_a`"))?;
-                let path_b = params
-                    .str("trace_b")?
-                    .ok_or_else(|| bad("bad-param", "trace `diff` needs `trace_b`"))?;
+                let path_a =
+                    params.str("trace_a")?.ok_or_else(|| bad("bad-param", "trace `diff` needs `trace_a`"))?;
+                let path_b =
+                    params.str("trace_b")?.ok_or_else(|| bad("bad-param", "trace `diff` needs `trace_b`"))?;
                 let trace_a = fd_trace::load_saved_or_file(path_a, Some(project_dir), image_base, mod_hint)
                     .map_err(|e| bad("bad-input", e))?;
                 let trace_b = fd_trace::load_saved_or_file(path_b, Some(project_dir), image_base, mod_hint)
@@ -2090,7 +2121,8 @@ impl Server {
                 let func_va = session.program().function(id).entry().0;
                 let mut worker = self.resident.worker();
                 let rendered = self.resident.render(id, &mut worker, TextOptions { addresses: true });
-                let annotated = fd_trace::annotate_c_text(&rendered.text, func_va, &trace_a, trace_b.as_ref());
+                let annotated =
+                    fd_trace::annotate_c_text(&rendered.text, func_va, &trace_a, trace_b.as_ref());
                 let mut j = JsonWriter::compact();
                 j.begin_object();
                 j.str_field("function", &session.plain_name(id));
@@ -2103,7 +2135,9 @@ impl Server {
                 j.end_object();
                 Ok(j.into_line())
             }
-            other => Err(bad("bad-param", format!("`mode`: expected import, diff, or annotate, got `{other}`"))),
+            other => {
+                Err(bad("bad-param", format!("`mode`: expected import, diff, or annotate, got `{other}`")))
+            }
         }
     }
 
@@ -2116,15 +2150,14 @@ impl Server {
             verify_vectors: params.uint("vectors")?.unwrap_or(64).clamp(1, 512) as u32,
             compile_check: params.flag("compile_check", false)?,
         };
-        let report = fd_extract::extract_function(self.session(), id, &opts)
-            .map_err(|e| failed("extract", e))?;
+        let report =
+            fd_extract::extract_function(self.session(), id, &opts).map_err(|e| failed("extract", e))?;
         Self::compact_report_json(&report.to_json())
     }
 
     fn op_migrate(&mut self, params: &Params<'_>) -> Result<String, OpError> {
-        let old_bin = params
-            .str("old_binary")?
-            .ok_or_else(|| bad("bad-param", "`migrate` needs `old_binary`"))?;
+        let old_bin =
+            params.str("old_binary")?.ok_or_else(|| bad("bad-param", "`migrate` needs `old_binary`"))?;
         let old_path = Path::new(old_bin);
         let new_path = Path::new(&self.file);
         let old_proj = match params.str("old_project")? {
@@ -2141,11 +2174,7 @@ impl Server {
 
         let dry_run = params.flag("dry_run", false)?;
         let force_overwrite = params.flag("force", false)?;
-        let mopts = fd_migrate::MigrateOptions {
-            dry_run,
-            min_confidence: 0.70,
-            force_overwrite,
-        };
+        let mopts = fd_migrate::MigrateOptions { dry_run, min_confidence: 0.70, force_overwrite };
         let report = fd_migrate::migrate_project(
             &old_session,
             self.session(),
