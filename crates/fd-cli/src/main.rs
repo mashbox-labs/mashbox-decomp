@@ -1016,7 +1016,7 @@ mod serve;
 
 fn general_help() -> String {
     let mut s = String::from(
-        "fast-decomp: a fast static decompiler for x86-64 PE and ELF images\n\nusage: fast-decomp COMMAND FILE [OPTIONS]\n\ncommands:\n",
+        "fast-decomp: a fast static decompiler for x86 (PE32), x86-64, and AArch64 PE, ELF, and Mach-O images\n\nusage: fast-decomp COMMAND FILE [OPTIONS]\n\ncommands:\n",
     );
     for c in COMMANDS {
         s.push_str(&format!("  {}\n", c.usage.replace('\n', "\n      ")));

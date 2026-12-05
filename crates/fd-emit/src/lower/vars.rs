@@ -698,7 +698,11 @@ impl Lower<'_, '_> {
         frame.dedup_by_key(|object| object.offset);
         // Size the address-only objects: up to the next object, and not across the stack pointer
         // at entry or into a range only the function's own accesses reach (P8(b)).
-        let word = i64::from(self.func.isa().ptr_bits / 8).max(1);
+        let word = if self.abi.return_address_bytes == 4 {
+            4
+        } else {
+            i64::from(self.func.isa().ptr_bits / 8).max(1)
+        };
         let private = self.facts.private_frame;
         for index in 0..frame.len() {
             if frame[index].size != 0 {

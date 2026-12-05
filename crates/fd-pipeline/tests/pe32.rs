@@ -129,3 +129,130 @@ fn pe32_native_driver_synthesizes_driver_entry_and_lifts_leave() {
         decomp.text
     );
 }
+
+#[test]
+fn pe32_branches_direct_and_indirect_calls_lift_cleanly_without_unknowns() {
+    // Realistic 32-bit x86 function (decoder / publisher-check style) at 0x00401000:
+    //   0x401000: push ebp               ; 55
+    //   0x401001: mov  ebp, esp          ; 89 e5
+    //   0x401003: push ebx               ; 53
+    //   0x401004: push esi               ; 56
+    //   0x401005: sub  esp, 8            ; 83 ec 08
+    //   0x401008: mov  esi, [ebp+8]      ; 8b 75 08      (a1: buffer/value)
+    //   0x40100b: mov  ebx, [ebp+0xc]    ; 8b 5d 0c      (a2: len/key)
+    //   0x40100e: test esi, esi          ; 85 f6
+    //   0x401010: je   0x401032          ; 74 20         -> return 0
+    //   0x401012: cmp  ebx, 0x10         ; 83 fb 10
+    //   0x401015: jb   0x401032          ; 72 1b         -> return 0
+    //   0x401017: push ebx               ; 53
+    //   0x401018: push esi               ; 56
+    //   0x401019: call 0x401040          ; e8 22 00 00 00 (direct 32-bit call to helper)
+    //   0x40101e: mov  [ebp-0xc], eax    ; 89 45 f4
+    //   0x401021: cmp  eax, 0xdeadbeef   ; 3d ef be ad de
+    //   0x401026: jne  0x401032          ; 75 0a         -> return 0
+    //   0x401028: push eax               ; 50
+    //   0x401029: call dword ptr [0x401100] ; ff 15 00 11 40 00 (indirect 32-bit call mem)
+    //   0x40102f: jmp  0x401034          ; eb 03         -> epilogue
+    //   0x401031: nop                    ; 90
+    //   0x401032: xor  eax, eax          ; 31 c0
+    //   0x401034: lea  esp, [ebp-8]      ; 8d 65 f8
+    //   0x401037: pop  esi               ; 5e
+    //   0x401038: pop  ebx               ; 5b
+    //   0x401039: pop  ebp               ; 5d
+    //   0x40103a: ret  8                 ; c2 08 00
+    //   0x40103d: nop; nop; nop          ; 90 90 90
+    //
+    // Helper at 0x401040 (stdcall):
+    //   0x401040: push ebp               ; 55
+    //   0x401041: mov  ebp, esp          ; 89 e5
+    //   0x401043: mov  eax, [ebp+8]      ; 8b 45 08
+    //   0x401046: xor  eax, [ebp+0xc]    ; 33 45 0c
+    //   0x401049: pop  ebp               ; 5d
+    //   0x40104a: ret  8                 ; c2 08 00
+    let mut code = vec![
+        0x55, // 0x00 push ebp
+        0x89, 0xe5, // 0x01 mov ebp, esp
+        0x53, // 0x03 push ebx
+        0x56, // 0x04 push esi
+        0x83, 0xec, 0x08, // 0x05 sub esp, 8
+        0x8b, 0x75, 0x08, // 0x08 mov esi, [ebp+8]
+        0x8b, 0x5d, 0x0c, // 0x0b mov ebx, [ebp+0xc]
+        0x85, 0xf6, // 0x0e test esi, esi
+        0x74, 0x20, // 0x10 je 0x401032
+        0x83, 0xfb, 0x10, // 0x12 cmp ebx, 0x10
+        0x72, 0x1b, // 0x15 jb 0x401032
+        0x53, // 0x17 push ebx
+        0x56, // 0x18 push esi
+        0xe8, 0x22, 0x00, 0x00, 0x00, // 0x19 call 0x401040
+        0x89, 0x45, 0xf4, // 0x1e mov [ebp-0xc], eax
+        0x3d, 0xef, 0xbe, 0xad, 0xde, // 0x21 cmp eax, 0xdeadbeef
+        0x75, 0x0a, // 0x26 jne 0x401032
+        0x50, // 0x28 push eax
+        0xff, 0x15, 0x00, 0x11, 0x40, 0x00, // 0x29 call dword ptr [0x401100]
+        0xeb, 0x03, // 0x2f jmp 0x401034
+        0x90, // 0x31 nop
+        0x31, 0xc0, // 0x32 xor eax, eax
+        0x8d, 0x65, 0xf8, // 0x34 lea esp, [ebp-8]
+        0x5e, // 0x37 pop esi
+        0x5b, // 0x38 pop ebx
+        0x5d, // 0x39 pop ebp
+        0xc2, 0x08, 0x00, // 0x3a ret 8
+        0x90, 0x90, 0x90, // 0x3d pad
+        // Helper at 0x401040:
+        0x55, // 0x40 push ebp
+        0x89, 0xe5, // 0x41 mov ebp, esp
+        0x8b, 0x45, 0x08, // 0x43 mov eax, [ebp+8]
+        0x33, 0x45, 0x0c, // 0x46 xor eax, [ebp+0xc]
+        0x5d, // 0x49 pop ebp
+        0xc2, 0x08, 0x00, // 0x4a ret 8
+    ];
+    code.resize(0x110, 0);
+    let bytes = build_pe32(&code, 3);
+    let image = Image::parse(bytes).expect("PE32 image should parse");
+    let session = Session::from_image(image, &Options::default(), Default::default())
+        .expect("PE32 session should open");
+
+    let main_id = session.program().function_at(fd_core::Va(0x0040_1000)).expect("main function");
+    let helper_id = session.program().function_at(fd_core::Va(0x0040_1040)).expect("helper function");
+
+    let mut worker = Worker::default();
+    let main_out = session.decompile_one(main_id, &mut worker, &FuncOptions::default());
+    let main_c = main_out.text.to_string();
+    assert!(
+        !main_c.contains("__unknown"),
+        "expected ZERO __unknown in 32-bit C with je/jb/jne/call/call[mem], got:\n{main_c}"
+    );
+    assert!(
+        !main_c.contains("graph-mismatch"),
+        "expected ZERO graph-mismatch diagnostics, got:\n{main_c}"
+    );
+    assert!(
+        !main_c.contains("unproven-stack"),
+        "expected ZERO unproven-stack diagnostics, got:\n{main_c}"
+    );
+    assert!(
+        main_c.contains("sub_401040"),
+        "expected lifted direct call to sub_401040, got:\n{main_c}"
+    );
+    assert!(
+        main_c.contains("0xdeadbeef") || main_c.contains("-0x21524111"),
+        "expected cmp constant 0xdeadbeef in C, got:\n{main_c}"
+    );
+
+    let helper_out = session.decompile_one(helper_id, &mut worker, &FuncOptions::default());
+    let helper_c = helper_out.text.to_string();
+    assert!(
+        helper_c.contains("uint32_t a1, uint32_t a2") && helper_c.contains("a1 ^ a2"),
+        "expected clean 32-bit helper signature and body, got:\n{helper_c}"
+    );
+
+    // Verify interior-address disassembly starts directly at 0x401019 (skipping earlier blocks/insns).
+    let mut win = String::new();
+    let next = session
+        .disassemble_window(main_id, Some(0x0040_1019), 256, &mut win)
+        .expect("disassemble_window should succeed");
+    assert!(win.contains("(from 0x401019)"), "expected (from 0x401019) header, got:\n{win}");
+    assert!(win.contains("0x401019"), "expected instruction at 0x401019, got:\n{win}");
+    assert!(!win.contains("0x401000  55"), "should not emit prologue before 0x401019, got:\n{win}");
+    assert!(next.is_some(), "expected truncation at 256-byte window, got:\n{win}");
+}

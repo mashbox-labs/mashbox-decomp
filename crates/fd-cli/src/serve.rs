@@ -113,10 +113,11 @@ pub(crate) const OPS: &[Op] = &[
     },
     Op {
         name: "decompile",
-        about: "One function's C text, exactly as a full export writes it with the current project, and its facts (signature with each parameter's location and status, callees, callers, strings, globals, class roles, the project's notes, diagnostics). Long texts come in windows of max_bytes; `changed_in` is the change token of its last change.",
+        about: "One function's C text, exactly as a full export writes it with the current project, and its facts (signature with each parameter's location and status, callees, callers, strings, globals, class roles, the project's notes, diagnostics). Long texts come in windows of max_bytes; `changed_in` is the change token of its last change. Pass `exact: true` with an address to split and decompile a standalone function starting at that exact address.",
         params: &[
             FUNCTION,
             ADDRESS,
+            p("exact", Kind::Bool, "discover and decompile a standalone function starting at the exact `address` (default false)"),
             p("addresses", Kind::Bool, "end every statement with the address of its machine instruction"),
             p("facts", Kind::Bool, "include the facts (default true); false returns the text only"),
             MAX_BYTES,
@@ -125,7 +126,7 @@ pub(crate) const OPS: &[Op] = &[
     },
     Op {
         name: "disasm",
-        about: "One function's disassembly, block by block, with each block's end and edges.",
+        about: "One function's disassembly, block by block, with each block's end and edges. When an interior `address` is given, starts at that address; `offset` is a byte offset from function entry (or an absolute VA).",
         params: &[FUNCTION, ADDRESS, MAX_BYTES, OFFSET],
     },
     Op {
@@ -1045,8 +1046,46 @@ impl Server {
     }
 
     fn decompile(&self, j: &mut JsonWriter, params: &Params<'_>) -> Result<(), OpError> {
-        let id = self.select(params)?;
+        let exact = params.flag("exact", false)?;
+        let req_va = params.address("address")?.or_else(|| {
+            params
+                .str("function")
+                .ok()
+                .flatten()
+                .filter(|s| s.starts_with("0x") || s.starts_with("0X"))
+                .and_then(crate::parse_number)
+        });
         let text_options = TextOptions { addresses: params.flag("addresses", false)? };
+        if exact {
+            let va = req_va.ok_or_else(|| bad("bad-param", "`exact: true` requires a hex `address`"))?;
+            let mut opts = self.session().options().clone();
+            opts.jobs = 1;
+            let exact_session = fd_pipeline::open_exact(&self.file, va, &opts)
+                .map_err(|e| failed("internal", e.to_string()))?;
+            let id = exact_session
+                .program()
+                .function_at(Va(va))
+                .ok_or_else(|| bad("not-found", format!("{va:#x} is not in executable memory")))?;
+            let mut worker = exact_session.new_worker();
+            let output = exact_session.decompile_one(
+                id,
+                &mut worker,
+                &fd_pipeline::FuncOptions { verify: None, text: text_options },
+            );
+            let text = output.text.to_string();
+            if params.flag("facts", true)? {
+                fd_pipeline::write_decompile_fields(j, &exact_session, &output, &text);
+            } else {
+                j.str_field("address", &Va(va).to_string());
+                j.str_field("name", &exact_session.names().function(id).to_string());
+                j.str_field("state", output.state.name());
+            }
+            j.bool_field("exact", true);
+            j.u64_field("changed_in", self.token());
+            return write_window(j, &text, params);
+        }
+        let id = self.select(params)?;
+        let entry = self.session().program().function(id).entry().0;
         let mut worker = self.resident.worker();
         let rendered = self.resident.render(id, &mut worker, text_options);
         if params.flag("facts", true)? {
@@ -1056,6 +1095,9 @@ impl Server {
             j.str_field("name", &self.session().names().function(id).to_string());
             j.str_field("state", rendered.output.state.name());
         }
+        if let Some(va) = req_va.filter(|&va| va != entry) {
+            j.str_field("resolved_from", &format!("{va:#x}"));
+        }
         j.u64_field("changed_in", self.resident.text_state(id).1);
         write_window(j, &rendered.text, params)
     }
@@ -1063,11 +1105,52 @@ impl Server {
     fn disasm(&self, j: &mut JsonWriter, params: &Params<'_>) -> Result<(), OpError> {
         let id = self.select(params)?;
         let session = self.session();
+        let func = session.program().function(id);
+        let entry = func.entry().0;
+        let req_va = params.address("address")?.or_else(|| {
+            params
+                .str("function")
+                .ok()
+                .flatten()
+                .filter(|s| s.starts_with("0x") || s.starts_with("0X"))
+                .and_then(crate::parse_number)
+        });
+        let max = (params.uint("max_bytes")?.unwrap_or(TEXT_BYTES as u64) as usize).clamp(256, TEXT_BYTES_MAX);
+        // `offset` is a byte offset from function entry, or an absolute VA (`>= entry` or `"0x..."`).
+        let explicit_offset = match params.address("offset") {
+            Ok(Some(v)) => Some(v),
+            Ok(None) => None,
+            Err(_) => params.uint("offset")?,
+        };
+        let start_va = match explicit_offset {
+            Some(off) if off >= entry => Some(off),
+            Some(off) if off > 0 => Some(entry.saturating_add(off)),
+            Some(_) => Some(entry),
+            None => req_va.filter(|&va| va > entry),
+        };
         let mut text = String::new();
-        session.disassemble(id, &mut text).map_err(|e| failed("internal", e))?;
-        j.str_field("address", &session.program().function(id).entry().to_string());
+        let next_va = session
+            .disassemble_window(id, start_va, max, &mut text)
+            .map_err(|e| failed("internal", e))?;
+        let effective_start = start_va.unwrap_or(entry);
+        j.str_field("address", &func.entry().to_string());
+        j.str_field("start_address", &format!("{effective_start:#x}"));
         j.str_field("name", &session.names().function(id).to_string());
-        write_window(j, &text, params)
+        j.str_field("text", &text);
+        j.u64_field("text_bytes", text.len() as u64);
+        j.u64_field("offset", effective_start.saturating_sub(entry));
+        j.bool_field("truncated", next_va.is_some());
+        match next_va {
+            Some(va) => {
+                j.str_field("next_address", &format!("{va:#x}"));
+                j.u64_field("next_offset", va.saturating_sub(entry));
+            }
+            None => {
+                j.null_field("next_address");
+                j.null_field("next_offset");
+            }
+        }
+        Ok(())
     }
 
     /// The strings' texts as written and ASCII-lower-cased, built on first use.

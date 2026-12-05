@@ -246,6 +246,22 @@ impl<'a, I: Isa> Driver<'a, I> {
         }
     }
 
+    /// Explores one exact address as a standalone function without scanning the rest of the image.
+    pub fn run_single(&mut self, va: u64) -> bool {
+        let Some(rva) = self.ctx.space.code_rva(va) else {
+            return false;
+        };
+        self.add_function(rva, Source::User, Evidence::Strong);
+        let mut explorer = Explorer::<I>::new(&self.ctx);
+        let data = explorer.explore(rva, false);
+        if let Some(func) = self.funcs.first_mut() {
+            func.data = data;
+            func.explored = true;
+        }
+        self.dirty.clear();
+        true
+    }
+
     /// Runs `f` and adds its wall time to `phase`.
     pub fn timed<T>(&mut self, phase: &'static str, f: impl FnOnce(&mut Self) -> T) -> T {
         let start = Instant::now();
@@ -455,22 +471,41 @@ impl<'a, I: Isa> Driver<'a, I> {
         let ctx = &self.ctx;
         let image = ctx.image;
         let mut targets: Vec<u32> = if ctx.absolute {
-            image
-                .mappings()
-                .par_iter()
-                .filter(|m| !m.perm.executable() && m.file_size >= 8)
-                .flat_map_iter(|m| {
-                    let bytes = image.bytes_from(m.va).unwrap_or(&[]);
-                    let skew = (m.va.wrapping_neg() & 7) as usize;
-                    bytes
-                        .get(skew..)
-                        .unwrap_or(&[])
-                        .as_chunks::<8>()
-                        .0
-                        .iter()
-                        .filter_map(|word| ctx.space.code_rva(u64::from_le_bytes(*word)))
-                })
-                .collect()
+            if image.arch() == fd_image::Arch::X86 {
+                image
+                    .mappings()
+                    .par_iter()
+                    .filter(|m| !m.perm.executable() && m.file_size >= 4)
+                    .flat_map_iter(|m| {
+                        let bytes = image.bytes_from(m.va).unwrap_or(&[]);
+                        let skew = (m.va.wrapping_neg() & 3) as usize;
+                        bytes
+                            .get(skew..)
+                            .unwrap_or(&[])
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .filter_map(|word| ctx.space.code_rva(u64::from(u32::from_le_bytes(*word))))
+                    })
+                    .collect()
+            } else {
+                image
+                    .mappings()
+                    .par_iter()
+                    .filter(|m| !m.perm.executable() && m.file_size >= 8)
+                    .flat_map_iter(|m| {
+                        let bytes = image.bytes_from(m.va).unwrap_or(&[]);
+                        let skew = (m.va.wrapping_neg() & 7) as usize;
+                        bytes
+                            .get(skew..)
+                            .unwrap_or(&[])
+                            .as_chunks::<8>()
+                            .0
+                            .iter()
+                            .filter_map(|word| ctx.space.code_rva(u64::from_le_bytes(*word)))
+                    })
+                    .collect()
+            }
         } else {
             image.pointer_slots().par_iter().filter_map(|slot| ctx.space.code_rva(slot.target)).collect()
         };

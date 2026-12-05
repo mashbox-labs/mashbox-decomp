@@ -232,12 +232,18 @@ fn saved_register(func: &Function, abi: &AbiDesc, scan: &Scan, slot: u32) -> Opt
 }
 
 /// `Some(r)` when the slot has the shape of a saved-register slot: every store of it (there is
-/// one) writes `EntryReg r` of one callee-saved register `r` of the slot's width.
+/// one) writes `EntryReg r` of one callee-saved register `r` of the slot's width (or a 32-bit
+/// truncation of `EntryReg r` under a 32-bit ABI).
 pub(crate) fn save_shaped(func: &Function, abi: &AbiDesc, scan: &Scan, slot: u32) -> Option<fd_ir::RegId> {
     let data = scan.slots.get(slot as usize)?;
+    let is_32 = abi.return_address_bytes == 4;
     let mut reg = None;
     for access in scan.slot_accesses(slot).filter(|a| a.store) {
-        let value = func.inst(func.args(access.inst)[1]);
+        let mut stored = func.args(access.inst)[1];
+        if is_32 && func.op(stored) == Op::Trunc && func.ty(stored).bits() == 32 {
+            stored = func.args(stored)[0];
+        }
+        let value = func.inst(stored);
         if value.op != Op::EntryReg
             || (!abi.callee_saved.contains(value.reg()) && abi.link != Some(value.reg()))
             || reg.is_some_and(|r| r != value.reg())
@@ -247,7 +253,7 @@ pub(crate) fn save_shaped(func: &Function, abi: &AbiDesc, scan: &Scan, slot: u32
         reg = Some(value.reg());
     }
     let reg = reg?;
-    let bytes = func.isa().reg(reg).map_or(0, |d| u32::from(d.bits) / 8);
+    let bytes = if is_32 { 4 } else { func.isa().reg(reg).map_or(0, |d| u32::from(d.bits) / 8) };
     (bytes == data.size()).then_some(reg)
 }
 

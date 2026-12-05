@@ -936,7 +936,7 @@ fn flow_slot(abi: &AbiDesc, loc: Loc) -> Option<usize> {
 /// The flow's parameter slot of the stack argument at `offset` from the entry stack pointer
 /// (the first [`super::FLOW_STACK_SLOTS`] stack arguments: slots 6 and 7).
 fn stack_slot(abi: &AbiDesc, offset: i32) -> Option<usize> {
-    let first = 8 + i64::from(abi.shadow_space);
+    let first = i64::from(abi.return_address_bytes) + i64::from(abi.shadow_space);
     let at = i64::from(offset) - first;
     (at >= 0 && at % 8 == 0 && at / 8 < super::FLOW_STACK_SLOTS as i64).then(|| 6 + (at / 8) as usize)
 }

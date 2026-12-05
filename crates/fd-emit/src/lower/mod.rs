@@ -379,7 +379,11 @@ impl Lower<'_, '_> {
         let t = &mut *self.t;
         t.param_slots.clear();
         let Some(params) = self.facts.params else { return };
-        let word = i64::from(func.isa().ptr_bits / 8).max(1);
+        let word = if self.abi.return_address_bytes == 4 {
+            4
+        } else {
+            i64::from(func.isa().ptr_bits / 8).max(1)
+        };
         for (index, param) in params.iter().enumerate() {
             let crate::ParamLoc::Stack(offset) = param.loc else { continue };
             let declared = match param.ty {
@@ -399,8 +403,8 @@ impl Lower<'_, '_> {
             return;
         }
         t.param_slots.sort_unstable_by_key(|slot| slot.offset);
-        // Two facts at one offset, or overlapping words: only the first names the location.
-        t.param_slots.dedup_by(|b, a| b.offset < a.offset + word);
+        // Two facts at one offset, or overlapping slots: only the first names the location.
+        t.param_slots.dedup_by(|b, a| b.offset < a.offset + i64::from(a.size));
         t.param_accesses.clear();
         for block in func.blocks() {
             for inst in func.block_insts(block) {

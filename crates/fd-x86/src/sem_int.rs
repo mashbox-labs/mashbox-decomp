@@ -1,7 +1,7 @@
 //! Semantics of the general-purpose (integer) instructions.
 
 use fd_ir::{Inst, IntCC, Op, TrapKind, Ty, UndefReason};
-use iced_x86::{Code, Mnemonic as M, Register};
+use iced_x86::{Code, Mnemonic as M, OpKind, Register};
 
 use crate::cx::{Bail, FlagSrc, Lifter, R};
 use crate::flags::{self, AF, CF, OF, PF, SF, ZF};
@@ -49,6 +49,18 @@ impl Lifter<'_, '_> {
         let ins = self.ins;
         match ins.mnemonic() {
             M::Mov => {
+                if self.bitness == 32
+                    && ins.op0_kind() == OpKind::Register
+                    && ins.op1_kind() == OpKind::Register
+                    && ins.op0_register().is_gpr32()
+                    && ins.op1_register().is_gpr32()
+                    && let (Some(dst), Some(src)) =
+                        (regs::gpr_loc(ins.op0_register()), regs::gpr_loc(ins.op1_register()))
+                {
+                    let v = self.get(src.root);
+                    self.set(dst.root, v);
+                    return Ok(());
+                }
                 let v = self.read(1)?;
                 self.write(0, v)
             }
@@ -75,7 +87,9 @@ impl Lifter<'_, '_> {
             M::Push => self.push(),
             M::Pop => self.pop(),
             M::Leave if matches!(ins.code(), Code::Leaveq | Code::Leaved) => self.leave(),
-            M::Enter if ins.code() == Code::Enterq_imm16_imm8 => self.enter(),
+            M::Enter if matches!(ins.code(), Code::Enterq_imm16_imm8 | Code::Enterd_imm16_imm8) => {
+                self.enter()
+            }
             M::Xchg => {
                 let (a, b) = (self.read(0)?, self.read(1)?);
                 self.write(0, b)?;
@@ -423,6 +437,14 @@ impl Lifter<'_, '_> {
         let bits = self.op_bits(0)?;
         // A segment override does not apply to `lea`: only the address computation is used.
         let addr = self.ea_without_segment()?;
+        if self.bitness == 32
+            && bits == 32
+            && self.ins.op0_kind() == OpKind::Register
+            && let Some(loc) = regs::gpr_loc(self.ins.op0_register())
+        {
+            self.set(loc.root, addr);
+            return Ok(());
+        }
         let v = self.zx(Ty::bits_of(bits), addr);
         self.write(0, v)
     }
@@ -439,6 +461,26 @@ impl Lifter<'_, '_> {
     }
 
     fn add(&mut self, with_carry: bool) -> R {
+        if self.bitness == 32
+            && !with_carry
+            && self.ins.op0_kind() == OpKind::Register
+            && self.ins.op0_register() == Register::ESP
+            && matches!(self.ins.op1_kind(), OpKind::Immediate8to32 | OpKind::Immediate32)
+        {
+            let imm = (self.ins.immediate(1) as u32 as i32) as i64 as u64;
+            let sp = self.get(RSP);
+            let delta = self.c(Ty::I64, imm);
+            let r64 = self.b.add(sp, delta);
+            self.set(RSP, r64);
+            let a32 = self.b.trunc(Ty::I32, sp);
+            let b32 = self.c(Ty::I32, imm);
+            let r32 = self.b.trunc(Ty::I32, r64);
+            if self.live != 0 {
+                self.flags_add(a32, b32, r32, None, true);
+            }
+            self.flag_src = FlagSrc::Result { r: r32 };
+            return Ok(());
+        }
         let (a, b) = self.read2()?;
         let carry = with_carry.then(|| self.get(regs::CF));
         let mut r = self.b.add(a, b);
@@ -486,6 +528,27 @@ impl Lifter<'_, '_> {
 
     /// `sub`, `sbb` and `cmp` (which does not store).
     fn sub(&mut self, with_borrow: bool, store: bool) -> R {
+        if self.bitness == 32
+            && !with_borrow
+            && store
+            && self.ins.op0_kind() == OpKind::Register
+            && self.ins.op0_register() == Register::ESP
+            && matches!(self.ins.op1_kind(), OpKind::Immediate8to32 | OpKind::Immediate32)
+        {
+            let imm = (self.ins.immediate(1) as u32 as i32) as i64 as u64;
+            let sp = self.get(RSP);
+            let delta = self.c(Ty::I64, imm);
+            let r64 = self.b.sub(sp, delta);
+            self.set(RSP, r64);
+            let a32 = self.b.trunc(Ty::I32, sp);
+            let b32 = self.c(Ty::I32, imm);
+            let r32 = self.b.trunc(Ty::I32, r64);
+            if self.live != 0 {
+                self.flags_sub(a32, b32, r32, None, true);
+            }
+            self.flag_src = FlagSrc::Sub { a: a32, b: b32 };
+            return Ok(());
+        }
         let (a, b) = self.read2()?;
         let borrow = with_borrow.then(|| self.get(regs::CF));
         // A fused `cmp` whose flags are dead needs no subtraction at all.
@@ -1314,7 +1377,11 @@ impl Lifter<'_, '_> {
             Code::Loop_rel8_64_ECX
             | Code::Loope_rel8_64_ECX
             | Code::Loopne_rel8_64_ECX
-            | Code::Jecxz_rel8_64 => Some(Register::ECX),
+            | Code::Jecxz_rel8_64
+            | Code::Loop_rel8_32_ECX
+            | Code::Loope_rel8_32_ECX
+            | Code::Loopne_rel8_32_ECX
+            | Code::Jecxz_rel8_32 => Some(Register::ECX),
             _ => None,
         };
         match ins.mnemonic() {

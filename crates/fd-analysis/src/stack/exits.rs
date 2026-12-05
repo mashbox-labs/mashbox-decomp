@@ -31,8 +31,17 @@ fn class(vals: &[Val], inst: Inst) -> Val {
 }
 
 /// Whether `value` is `EntryReg reg`, directly or through block parameters all of whose arguments
-/// are (parameters that only receive each other and that value included).
-fn holds_entry(func: &Function, cfg: &Cfg, value: Inst, reg: RegId, scratch: &mut ExitScratch) -> bool {
+/// are (parameters that only receive each other and that value included). Under a 32-bit ABI,
+/// `ZExt(I64, Trunc(I32, EntryReg reg))` from a 32-bit push/pop pair also counts.
+fn holds_entry(
+    func: &Function,
+    cfg: &Cfg,
+    abi: &AbiDesc,
+    value: Inst,
+    reg: RegId,
+    scratch: &mut ExitScratch,
+) -> bool {
+    let is_32 = abi.return_address_bytes == 4;
     scratch.visited.clear();
     scratch.stack.clear();
     scratch.stack.push(value);
@@ -47,6 +56,9 @@ fn holds_entry(func: &Function, cfg: &Cfg, value: Inst, reg: RegId, scratch: &mu
         let data = func.inst(v);
         match data.op {
             Op::EntryReg if data.reg() == reg => {}
+            Op::ZExt | Op::Trunc if is_32 => {
+                scratch.stack.push(func.args(v)[0]);
+            }
             Op::Param => {
                 let Some(block) = func.inst_block(v) else { return false };
                 let Some(index) = func.block_params(block).position(|p| p == v) else { return false };
@@ -78,6 +90,7 @@ fn reloads_saved(
     reg: RegId,
     scratch: &mut ExitScratch,
 ) -> bool {
+    let is_32 = abi.return_address_bytes == 4;
     scratch.visited.clear();
     scratch.stack.clear();
     scratch.stack.push(value);
@@ -93,6 +106,9 @@ fn reloads_saved(
         let data = func.inst(v);
         match data.op {
             Op::EntryReg if data.reg() == reg => {}
+            Op::ZExt | Op::Trunc if is_32 => {
+                scratch.stack.push(func.args(v)[0]);
+            }
             Op::Load => {
                 let saved = scan.access(v).and_then(|a| super::save_shaped(func, abi, scan, a.slot));
                 if saved != Some(reg) {
@@ -166,13 +182,24 @@ pub(crate) fn narrow_exits(
                 let expected = if tail_call { 0 } else { rab };
                 balance = match class(vals, value) {
                     Val::Frame { base: 0, off } if off == expected => Balance::Balanced,
+                    // Win32 stdcall / fastcall / thiscall: `ret imm16` pops callee-cleaned
+                    // arguments above the 4-byte return address.
+                    Val::Frame { base: 0, off }
+                        if rab == 4
+                            && !tail_call
+                            && off > expected
+                            && (off - expected) % 4 == 0
+                            && (off - expected) <= 256 =>
+                    {
+                        Balance::Balanced
+                    }
                     Val::Frame { base: 0, off } => Balance::Offset(off - expected),
                     _ => Balance::Unknown,
                 };
                 if balance == Balance::Balanced {
                     continue;
                 }
-            } else if abi.callee_saved.contains(reg) && holds_entry(func, cfg, value, reg, scratch) {
+            } else if abi.callee_saved.contains(reg) && holds_entry(func, cfg, abi, value, reg, scratch) {
                 preserved.insert(reg);
                 continue;
             } else if abi.callee_saved.contains(reg)
@@ -228,6 +255,7 @@ pub(crate) fn call_facts(
 ) {
     let shadow = i64::from(abi.shadow_space);
     let rab = i64::from(abi.return_address_bytes);
+    let stride: i64 = if rab == 4 { 4 } else { 8 };
     // The entry offsets some store writes exactly: the only positions worth a walk.
     scratch.stored.clear();
     for block in cfg.rpo() {
@@ -235,7 +263,7 @@ pub(crate) fn call_facts(
             if func.op(inst) == Op::Store
                 && let Some(a) = scan.access(inst)
                 && a.base == 0
-                && a.size <= 8
+                && a.size <= stride as u32
             {
                 scratch.stored.push(a.lo);
             }
@@ -254,7 +282,7 @@ pub(crate) fn call_facts(
         let call = site.inst;
         let sp = if tail { Some(rab) } else { site.sp.exact() };
         // (No slot is live after a tail call: the area is bounded by the argument positions.)
-        let area_end = if tail { rab + shadow + 8 * 32 } else { live.area_end(call).unwrap_or(0) };
+        let area_end = if tail { rab + shadow + stride * 32 } else { live.area_end(call).unwrap_or(0) };
         let first = out.stack_args.len() as u32;
         // A call whose stack pointer is no frame offset (after a dynamic allocation): its
         // positions are offsets from that stack pointer's value, written by stores addressed
@@ -273,7 +301,7 @@ pub(crate) fn call_facts(
         if let Some(start) = start {
             let mut wanted = 0u32;
             for k in 0..MAX_POSITIONS {
-                let lo = start + 8 * k as i64;
+                let lo = start + stride * k as i64;
                 if relative.is_some() {
                     wanted |= 1 << k;
                     continue;
@@ -286,13 +314,13 @@ pub(crate) fn call_facts(
                 }
             }
             written = if relative.is_some() { 0 } else { wanted };
-            reaching_stores(func, cfg, &locate, call, start, wanted, scratch);
+            reaching_stores(func, cfg, &locate, call, start, stride, wanted, scratch);
             // Every position written: one the function left alone still holds its own incoming
             // argument (a tail call), or one the callee does not read (a call), so a gap does
             // not end the list.
             for (k, &reach) in scratch.reach.iter().enumerate() {
                 if let Reach::Store(store) = reach {
-                    let lo = start + 8 * k as i64;
+                    let lo = start + stride * k as i64;
                     let size = func.ty(func.args(store)[1]).bits() / 8;
                     let only_argument = relative.is_none() && only_argument(scan, lo);
                     let value = func.args(store)[1];
@@ -417,6 +445,7 @@ fn reaching_stores(
     locate: &Locate,
     call: Inst,
     start: i64,
+    stride: i64,
     wanted: u32,
     scratch: &mut ExitScratch,
 ) {
@@ -479,12 +508,12 @@ fn reaching_stores(
                         if pending & (1 << k) == 0 {
                             continue;
                         }
-                        let lo = start + 8 * k as i64;
-                        if shi <= lo || slo >= lo + 8 {
+                        let lo = start + stride * k as i64;
+                        if shi <= lo || slo >= lo + stride {
                             continue;
                         }
                         pending &= !(1 << k);
-                        if exact && slo == lo && shi - slo <= 8 {
+                        if exact && slo == lo && shi - slo <= stride {
                             set(&mut scratch.reach, k, Reach::Store(inst));
                         } else {
                             set(&mut scratch.reach, k, Reach::Partial);

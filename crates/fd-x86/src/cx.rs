@@ -91,6 +91,8 @@ pub(crate) struct Lifter<'a, 'f> {
     pub resolver: Option<&'a dyn crate::lift::CallResolver>,
     /// `LiftOptions::through_rax`.
     pub through_rax: &'a [Va],
+    /// Decoder bitness (32 for x86, 64 for x86-64).
+    pub bitness: u32,
 }
 
 impl<'a, 'f> Lifter<'a, 'f> {
@@ -112,6 +114,7 @@ impl<'a, 'f> Lifter<'a, 'f> {
             selector: None,
             resolver: None,
             through_rax: &[],
+            bitness: 64,
         }
     }
 
@@ -320,7 +323,21 @@ impl<'a, 'f> Lifter<'a, 'f> {
                 None => scaled,
             });
         }
-        let displacement = ins.memory_displacement64();
+        let raw_disp = ins.memory_displacement64();
+        let displacement = if self.bitness == 32 && sum.is_some() {
+            // In 32-bit mode, iced-x86 zero-extends negative 32-bit displacements (e.g. [ebp-4]
+            // -> 0xffff_fffc). Sign-extend stack/frame offsets and small negative displacements so
+            // 64-bit IR pointer arithmetic computes `base - 4` instead of `base + 0xffff_fffc`.
+            let d32 = raw_disp as u32;
+            let frame_base = matches!(base, Register::EBP | Register::ESP);
+            if frame_base || d32 >= 0xFFFF_0000 {
+                (d32 as i32) as i64 as u64
+            } else {
+                u64::from(d32)
+            }
+        } else {
+            raw_disp
+        };
         Ok(match sum {
             Some(sum) if displacement == 0 => sum,
             Some(sum) => {
@@ -331,10 +348,10 @@ impl<'a, 'f> Lifter<'a, 'f> {
         })
     }
 
-    /// Applies 32-bit address-size truncation and the FS/GS base to an address sum.
+    /// Applies 32-bit address-size truncation (in 64-bit mode) and the FS/GS base to an address sum.
     fn finish_address(&mut self, mut addr: Inst) -> Inst {
         let ins = self.ins;
-        if ins.memory_base().is_gpr32() || ins.memory_index().is_gpr32() {
+        if self.bitness != 32 && (ins.memory_base().is_gpr32() || ins.memory_index().is_gpr32()) {
             let low = self.b.trunc(Ty::I32, addr);
             addr = self.b.zext(Ty::I64, low);
         }
@@ -360,7 +377,7 @@ impl<'a, 'f> Lifter<'a, 'f> {
     pub(crate) fn ea_without_segment(&mut self) -> R<Inst> {
         let ins = self.ins;
         let mut addr = self.address_sum()?;
-        if ins.memory_base().is_gpr32() || ins.memory_index().is_gpr32() {
+        if self.bitness != 32 && (ins.memory_base().is_gpr32() || ins.memory_index().is_gpr32()) {
             let low = self.b.trunc(Ty::I32, addr);
             addr = self.b.zext(Ty::I64, low);
         }

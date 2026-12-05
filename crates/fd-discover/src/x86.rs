@@ -122,7 +122,7 @@ impl X86Cursor<'_> {
         }
         if instr.mnemonic() == Mnemonic::Mov
             && instr.op0_kind() == OpKind::Register
-            && instr.op0_register().is_gpr64()
+            && (instr.op0_register().is_gpr64() || instr.op0_register().is_gpr32())
             && instr.op1_kind() == OpKind::Memory
             && let Some(slot) = constant_address(instr)
         {
@@ -276,7 +276,7 @@ impl Cursor for X86Cursor<'_> {
             {
                 !relaxed
                     || (instr.op0_kind() == OpKind::Memory
-                        && instr.memory_base() == Register::RAX
+                        && matches!(instr.memory_base(), Register::RAX | Register::EAX)
                         && instr.memory_index() == Register::None
                         && instr.op1_register() == Register::AL)
             }
@@ -387,8 +387,11 @@ fn stack_op(instr: &Instruction) -> Option<StackOp> {
             Some(Register::RBP) => StackOp::PopFrame(-instr.stack_pointer_increment()),
             _ => StackOp::Grow(-instr.stack_pointer_increment()),
         }),
-        M::Leave if instr.code() == Code::Leaveq => Some(StackOp::Leave),
-        M::Enter if instr.code() == Code::Enterq_imm16_imm8 && instr.immediate8_2nd() == 0 => {
+        M::Leave if matches!(instr.code(), Code::Leaveq | Code::Leaved) => Some(StackOp::Leave),
+        M::Enter
+            if matches!(instr.code(), Code::Enterq_imm16_imm8 | Code::Enterd_imm16_imm8)
+                && instr.immediate8_2nd() == 0 =>
+        {
             Some(StackOp::Enter(i32::from(instr.immediate16())))
         }
         M::Leave | M::Enter => Some(StackOp::Lost),
@@ -414,23 +417,35 @@ fn stack_op(instr: &Instruction) -> Option<StackOp> {
     }
 }
 
-/// `instr` writes its first operand, a part of `rsp`.
+/// `instr` writes its first operand, a part of `rsp` / `esp`.
 fn rsp_write(
     instr: &Instruction,
     mnemonic: Mnemonic,
     dest: Option<Register>,
     src: Option<Register>,
 ) -> StackOp {
-    if dest != Some(Register::RSP) {
-        // A 32-bit write zero-extends; a narrower one merges: neither is a frame operation.
+    let is_32 = dest == Some(Register::ESP);
+    if dest != Some(Register::RSP) && !is_32 {
+        // A narrower write merges: not a frame operation.
         return StackOp::Lost;
     }
     let constant = |value: i64| i32::try_from(value).ok();
     let op = match mnemonic {
         Mnemonic::Sub | Mnemonic::Add
-            if matches!(instr.op1_kind(), OpKind::Immediate8to64 | OpKind::Immediate32to64) =>
+            if matches!(
+                instr.op1_kind(),
+                OpKind::Immediate8to64
+                    | OpKind::Immediate32to64
+                    | OpKind::Immediate8to32
+                    | OpKind::Immediate32
+            ) =>
         {
-            let n = constant(instr.immediate(1) as i64);
+            let raw = if is_32 {
+                (instr.immediate(1) as u32 as i32) as i64
+            } else {
+                instr.immediate(1) as i64
+            };
+            let n = constant(raw);
             if mnemonic == Mnemonic::Sub {
                 n.map(StackOp::Grow)
             } else {
@@ -438,34 +453,47 @@ fn rsp_write(
             }
         }
         Mnemonic::Lea if instr.memory_index() == Register::None => {
-            let disp = constant(instr.memory_displacement64() as i64);
+            let raw = if is_32 {
+                (instr.memory_displacement64() as u32 as i32) as i64
+            } else {
+                instr.memory_displacement64() as i64
+            };
+            let disp = constant(raw);
             match instr.memory_base() {
-                Register::RSP => disp.and_then(i32::checked_neg).map(StackOp::Grow),
-                Register::RBP => disp.map(StackOp::FromFrame),
+                Register::RSP | Register::ESP => disp.and_then(i32::checked_neg).map(StackOp::Grow),
+                Register::RBP | Register::EBP => disp.map(StackOp::FromFrame),
                 _ => None,
             }
         }
-        Mnemonic::Mov if src == Some(Register::RBP) => Some(StackOp::FromFrame(0)),
+        Mnemonic::Mov if matches!(src, Some(Register::RBP | Register::EBP)) => Some(StackOp::FromFrame(0)),
         _ => None,
     };
     op.unwrap_or(StackOp::Lost)
 }
 
-/// `instr` writes its first operand, a part of `rbp`.
+/// `instr` writes its first operand, a part of `rbp` / `ebp`.
 fn rbp_write(
     instr: &Instruction,
     mnemonic: Mnemonic,
     dest: Option<Register>,
     src: Option<Register>,
 ) -> StackOp {
-    if dest != Some(Register::RBP) {
+    let is_32 = dest == Some(Register::EBP);
+    if dest != Some(Register::RBP) && !is_32 {
         return StackOp::ClobberFrame;
     }
     match mnemonic {
-        Mnemonic::Mov if src == Some(Register::RSP) => StackOp::SetFrame(0),
-        Mnemonic::Lea if instr.memory_base() == Register::RSP && instr.memory_index() == Register::None => {
-            i32::try_from(instr.memory_displacement64() as i64)
-                .map_or(StackOp::ClobberFrame, StackOp::SetFrame)
+        Mnemonic::Mov if matches!(src, Some(Register::RSP | Register::ESP)) => StackOp::SetFrame(0),
+        Mnemonic::Lea
+            if matches!(instr.memory_base(), Register::RSP | Register::ESP)
+                && instr.memory_index() == Register::None =>
+        {
+            let raw = if is_32 {
+                (instr.memory_displacement64() as u32 as i32) as i64
+            } else {
+                instr.memory_displacement64() as i64
+            };
+            i32::try_from(raw).map_or(StackOp::ClobberFrame, StackOp::SetFrame)
         }
         _ => StackOp::ClobberFrame,
     }

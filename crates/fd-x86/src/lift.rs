@@ -259,6 +259,7 @@ pub fn lift_with<'c>(
         let mut lifter = Lifter::new(Builder::new(out), abi, scratch);
         lifter.resolver = options.resolver;
         lifter.through_rax = options.through_rax;
+        lifter.bitness = bitness;
         for _ in graph.blocks().ids() {
             lifter.b.new_block();
         }
@@ -461,9 +462,17 @@ pub(crate) enum Class {
     Unknown,
 }
 
-/// A near `jmp` in any form.
+/// A near `jmp` in any form (64-bit or 32-bit).
 fn is_near_jmp(ins: &Instruction) -> bool {
-    matches!(ins.code(), Code::Jmp_rel8_64 | Code::Jmp_rel32_64 | Code::Jmp_rm64)
+    matches!(
+        ins.code(),
+        Code::Jmp_rel8_64
+            | Code::Jmp_rel32_64
+            | Code::Jmp_rm64
+            | Code::Jmp_rel8_32
+            | Code::Jmp_rel32_32
+            | Code::Jmp_rm32
+    )
 }
 
 fn is_near_ret(ins: &Instruction) -> bool {
@@ -472,7 +481,8 @@ fn is_near_ret(ins: &Instruction) -> bool {
 
 /// An instruction that jumps when a condition holds: `jcc`, `jrcxz`, `jecxz`, `loop*`.
 fn is_cond_jump(ins: &Instruction) -> bool {
-    ins.flow_control() == FlowControl::ConditionalBranch && ins.op0_kind() == OpKind::NearBranch64
+    ins.flow_control() == FlowControl::ConditionalBranch
+        && matches!(ins.op0_kind(), OpKind::NearBranch64 | OpKind::NearBranch32)
 }
 
 /// Lifts an instruction that is not the last of its block.
@@ -483,9 +493,10 @@ fn lift_inner(lifter: &mut Lifter<'_, '_>, call: Option<&CallSite>) -> Outcome {
             lifter.lift_plain();
             Outcome::Continues
         }
-        // `call $+5` reads RIP: it pushes the address of the next instruction and goes there.
+        // `call $+5` reads RIP/EIP: it pushes the address of the next instruction and goes there.
         _ if flags::is_call_next(&ins) => {
-            let next = lifter.c(Ty::I64, ins.next_ip());
+            let ty = if lifter.bitness == 32 { Ty::I32 } else { Ty::I64 };
+            let next = lifter.c(ty, ins.next_ip());
             lifter.push_value(next);
             Outcome::Continues
         }
@@ -598,7 +609,8 @@ fn lift_last(
         BlockEnd::TailCall { target } if is_near_jmp(&ins) => match lifter.branch_target() {
             Ok(value) => {
                 let direct = target.or_else(|| {
-                    (ins.op0_kind() == OpKind::NearBranch64).then(|| Va(ins.near_branch_target()))
+                    matches!(ins.op0_kind(), OpKind::NearBranch64 | OpKind::NearBranch32)
+                        .then(|| Va(ins.near_branch_target()))
                 });
                 lifter.tail_call(value, direct);
                 Outcome::Terminated
@@ -677,9 +689,10 @@ fn lift_call(lifter: &mut Lifter<'_, '_>, site: Option<&CallSite>, last_noreturn
             return Outcome::Continues;
         }
     };
-    let mut direct = site
-        .and_then(|site| site.target)
-        .or_else(|| (ins.op0_kind() == OpKind::NearBranch64).then(|| Va(ins.near_branch_target())));
+    let mut direct = site.and_then(|site| site.target).or_else(|| {
+        matches!(ins.op0_kind(), OpKind::NearBranch64 | OpKind::NearBranch32)
+            .then(|| Va(ins.near_branch_target()))
+    });
     let (target, direct) = match direct {
         Some(stub) if lifter.through_rax.binary_search(&stub).is_ok() => {
             direct = None;
@@ -723,8 +736,9 @@ fn lift_ret(lifter: &mut Lifter<'_, '_>) -> Outcome {
     } else {
         0
     };
+    let ret_bytes = if matches!(lifter.ins.code(), Code::Retnd | Code::Retnd_imm16) { 4 } else { 8 };
     let sp = lifter.get(RSP);
-    let amount = lifter.c(Ty::I64, 8 + extra);
+    let amount = lifter.c(Ty::I64, ret_bytes + extra);
     let sp = lifter.b.add(sp, amount);
     lifter.set(RSP, sp);
     let reads = core::mem::take(&mut lifter.scratch.return_reads);
@@ -860,10 +874,16 @@ impl Lifter<'_, '_> {
     /// The destination of the current `jmp` or `call`: a constant, or the value of its operand.
     fn branch_target(&mut self) -> Result<Inst, Bail> {
         match self.ins.op0_kind() {
-            OpKind::NearBranch64 => Ok(self.c(Ty::I64, self.ins.near_branch_target())),
+            OpKind::NearBranch64 | OpKind::NearBranch32 => {
+                Ok(self.c(Ty::I64, self.ins.near_branch_target()))
+            }
             OpKind::Register | OpKind::Memory if self.ins.code() != Code::INVALID => {
                 let value = self.read(0)?;
-                if self.b.ty(value) == Ty::I64 { Ok(value) } else { Err(Bail) }
+                match self.b.ty(value) {
+                    Ty::I64 => Ok(value),
+                    Ty::I32 => Ok(self.b.zext(Ty::I64, value)),
+                    _ => Err(Bail),
+                }
             }
             _ => Err(Bail),
         }

@@ -120,7 +120,7 @@ pub(crate) fn is_real_call(ins: &Instruction) -> bool {
 /// `call` to the next instruction: the position-independent-code idiom for reading RIP.
 pub(crate) fn is_call_next(ins: &Instruction) -> bool {
     ins.mnemonic() == Mnemonic::Call
-        && ins.op0_kind() == OpKind::NearBranch64
+        && matches!(ins.op0_kind(), OpKind::NearBranch64 | OpKind::NearBranch32)
         && ins.near_branch_target() == ins.next_ip()
 }
 

@@ -244,6 +244,14 @@ pub fn open(path: impl AsRef<Path>, options: &Options) -> Result<Session, Error>
     Session::open_image(image, options, clock.elapsed(), path.parent())
 }
 
+/// Loads `path` and discovers only a single standalone function starting at exact virtual address `va`.
+pub fn open_exact(path: impl AsRef<Path>, va: u64, options: &Options) -> Result<Session, Error> {
+    let clock = Instant::now();
+    let path = path.as_ref();
+    let image = load_image(path)?;
+    Session::open_image_exact(image, va, options, clock.elapsed(), path.parent())
+}
+
 impl Session {
     /// Discovers the functions of an image loaded by the caller (a PDB is only read when
     /// `Options::pdb` names it).
@@ -258,6 +266,27 @@ impl Session {
         options: &Options,
         load_time: Duration,
         dir: Option<&Path>,
+    ) -> Result<Session, Error> {
+        Session::open_image_inner(image, options, load_time, dir, None)
+    }
+
+    /// Opens a single-function session discovered starting at exact virtual address `exact_va`.
+    pub fn open_image_exact(
+        image: Image,
+        exact_va: u64,
+        options: &Options,
+        load_time: Duration,
+        dir: Option<&Path>,
+    ) -> Result<Session, Error> {
+        Session::open_image_inner(image, options, load_time, dir, Some(exact_va))
+    }
+
+    fn open_image_inner(
+        image: Image,
+        options: &Options,
+        load_time: Duration,
+        dir: Option<&Path>,
+        exact_va: Option<u64>,
     ) -> Result<Session, Error> {
         let clock = Instant::now();
         let debug = if options.no_debug {
@@ -311,12 +340,16 @@ impl Session {
             debug_entries: &debug_entries,
             ..fd_discover::Options::default()
         };
-        let program =
-            pool.install(|| fd_discover::discover(&image, &discover_options)).map_err(Error::Discover)?;
+        let program = if let Some(va) = exact_va {
+            pool.install(|| fd_discover::discover_single(&image, va, &discover_options))
+                .map_err(Error::Discover)?
+        } else {
+            pool.install(|| fd_discover::discover(&image, &discover_options)).map_err(Error::Discover)?
+        };
         let analysis = AnalysisFacts::new(&image, &program);
         let image_imports = image.imports().len();
         let mut debug_messages = debug.messages;
-        let libsig = if debug.info.is_some() || image.arch() != fd_image::Arch::X86_64 {
+        let libsig = if exact_va.is_some() || debug.info.is_some() || image.arch() != fd_image::Arch::X86_64 {
             None
         } else {
             crate::libsig::recognize(
@@ -1090,6 +1123,19 @@ impl Session {
     /// Appends the disassembly of function `id` to `out`, block by block with the edges.
     pub fn disassemble(&self, id: FuncId, out: &mut String) -> Result<(), String> {
         crate::text::disassemble(self, id, out)
+    }
+
+    /// Appends a bounded disassembly window of function `id` starting at `start_va` (or entry when
+    /// `None`), stopping cleanly at an instruction boundary once `max_bytes` would be exceeded.
+    /// Returns the VA of the next undisplayed instruction when truncated.
+    pub fn disassemble_window(
+        &self,
+        id: FuncId,
+        start_va: Option<u64>,
+        max_bytes: usize,
+        out: &mut String,
+    ) -> Result<Option<u64>, String> {
+        crate::text::disassemble_window(self, id, start_va, max_bytes, out)
     }
 
     /// Sorted basic-block index for `O(log B)` address -> owning function lookup.

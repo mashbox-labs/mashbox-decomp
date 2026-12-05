@@ -198,3 +198,25 @@ pub fn discover_timed(image: &Image, options: &Options<'_>) -> Result<(Program, 
         }
     }
 }
+
+/// Discovers a single standalone function starting at the exact virtual address `entry`
+/// (even if `entry` lies inside another function or in an undiscovered gap).
+pub fn discover_single(image: &Image, entry: u64, options: &Options<'_>) -> Result<Program, DiscoverError> {
+    match image.arch() {
+        Arch::X86 => {
+            let mut driver = driver::Driver::<x86::X86<32>>::new(image, options);
+            driver.run_single(entry);
+            Ok(driver.finish().0)
+        }
+        Arch::X86_64 => {
+            let mut driver = driver::Driver::<x86::X86<64>>::new(image, options);
+            driver.run_single(entry);
+            Ok(driver.finish().0)
+        }
+        Arch::Aarch64 => {
+            let mut driver = driver::Driver::<arm64::Arm64>::new(image, options);
+            driver.run_single(entry);
+            Ok(driver.finish().0)
+        }
+    }
+}

@@ -548,6 +548,20 @@ pub(crate) fn strip_provenance(text: &mut String, start: usize) {
 /// Appends the disassembly of function `id`: one paragraph per block with its instructions
 /// (Intel syntax), its end and its successor edges; call targets are named.
 pub fn disassemble(session: &Session, id: FuncId, out: &mut String) -> Result<(), String> {
+    let _ = disassemble_window(session, id, None, usize::MAX, out)?;
+    Ok(())
+}
+
+/// Appends a bounded disassembly window of function `id` starting at `start_va` (or entry),
+/// stopping cleanly at an instruction boundary once `max_bytes` would be exceeded. Returns the VA
+/// of the next undisplayed instruction when truncated.
+pub fn disassemble_window(
+    session: &Session,
+    id: FuncId,
+    start_va: Option<u64>,
+    max_bytes: usize,
+    out: &mut String,
+) -> Result<Option<u64>, String> {
     let mut graph = FuncGraph::new();
     session
         .program()
@@ -560,8 +574,30 @@ pub fn disassemble(session: &Session, id: FuncId, out: &mut String) -> Result<()
     formatter.options_mut().set_first_operand_char_index(8);
     let mut instruction = Instruction::default();
     let mut line = String::new();
-    let _ = writeln!(out, "; {} @ {}", names.function(id), graph.entry());
-    for (index, block) in graph.blocks().iter().enumerate() {
+    let mut row = String::new();
+    let start_pos = out.len();
+    let mut emitted_insns = 0usize;
+    let entry_va = graph.entry().0;
+    let floor = start_va.filter(|&v| v > entry_va);
+    if let Some(v) = floor {
+        let _ = writeln!(out, "; {} @ {} (from {v:#x})", names.function(id), graph.entry());
+    } else {
+        let _ = writeln!(out, "; {} @ {}", names.function(id), graph.entry());
+    }
+    let mut blocks: Vec<(usize, fd_core::FgBlockData)> =
+        graph.blocks().iter().copied().enumerate().collect();
+    if floor.is_some() {
+        blocks.sort_by_key(|(_, b)| b.start.0);
+    }
+    for (index, block) in blocks {
+        if let Some(min_va) = floor
+            && block.end.0 <= min_va
+        {
+            continue;
+        }
+        if max_bytes < usize::MAX && emitted_insns > 0 && out.len() - start_pos + 32 > max_bytes {
+            return Ok(Some(floor.map_or(block.start.0, |m| m.max(block.start.0))));
+        }
         let _ = writeln!(out, "\nblock {} .. {}:", block.start, block.end);
         let len = block.end.0.saturating_sub(block.start.0);
         let bytes = match image.bytes_at(block.start.0, len) {
@@ -576,51 +612,81 @@ pub fn disassemble(session: &Session, id: FuncId, out: &mut String) -> Result<()
             while off < bytes.len() {
                 let pc = block.start.0.wrapping_add(off as u64);
                 let Some(raw_bytes) = bytes.get(off..off + 4) else { break };
+                off += 4;
+                if let Some(min_va) = floor
+                    && pc < min_va
+                {
+                    continue;
+                }
                 let raw = u32::from_le_bytes([raw_bytes[0], raw_bytes[1], raw_bytes[2], raw_bytes[3]]);
                 let ins = fd_arm64::decode(raw, pc);
                 line.clear();
                 fd_arm64::format_inst(&ins, &mut line);
-                let _ = write!(out, "  {pc:#x}  {raw:08x}        {line}");
+                row.clear();
+                let _ = write!(row, "  {pc:#x}  {raw:08x}        {line}");
                 let va = Va(pc);
                 if let Some(import) = names.import_at(va) {
-                    let _ = write!(out, "    ; {import}");
+                    let _ = write!(row, "    ; {import}");
                 } else if let Some(name) = graph
                     .all_calls()
                     .iter()
                     .find(|c| c.va == va)
                     .and_then(|call| call.target.and_then(|t| names.function_at(t)))
                 {
-                    let _ = write!(out, "    ; {name}");
+                    let _ = write!(row, "    ; {name}");
                 }
-                out.push('\n');
-                off += 4;
+                row.push('\n');
+                if max_bytes < usize::MAX
+                    && emitted_insns > 0
+                    && out.len() - start_pos + row.len() > max_bytes
+                {
+                    return Ok(Some(pc));
+                }
+                out.push_str(&row);
+                emitted_insns += 1;
             }
         } else {
-            let mut decoder = Decoder::with_ip(image.arch().bitness(), bytes, block.start.0, DecoderOptions::NONE);
+            let mut decoder =
+                Decoder::with_ip(image.arch().bitness(), bytes, block.start.0, DecoderOptions::NONE);
             while decoder.can_decode() {
                 decoder.decode_out(&mut instruction);
+                let ip = instruction.ip();
+                if let Some(min_va) = floor
+                    && ip < min_va
+                {
+                    continue;
+                }
                 line.clear();
                 formatter.format(&instruction, &mut line);
-                let at = (instruction.ip() - block.start.0) as usize;
+                let at = (ip - block.start.0) as usize;
                 let raw = bytes.get(at..at + instruction.len()).unwrap_or(&[]);
-                let _ = write!(out, "  {:#x}  ", instruction.ip());
+                row.clear();
+                let _ = write!(row, "  {ip:#x}  ");
                 for b in raw {
-                    let _ = write!(out, "{b:02x}");
+                    let _ = write!(row, "{b:02x}");
                 }
                 let pad = 24usize.saturating_sub(raw.len() * 2);
-                let _ = write!(out, "{:pad$}{line}", "");
-                let va = Va(instruction.ip());
+                let _ = write!(row, "{:pad$}{line}", "");
+                let va = Va(ip);
                 if let Some(import) = names.import_at(va) {
-                    let _ = write!(out, "    ; {import}");
+                    let _ = write!(row, "    ; {import}");
                 } else if let Some(name) = graph
                     .all_calls()
                     .iter()
                     .find(|c| c.va == va)
                     .and_then(|call| call.target.and_then(|t| names.function_at(t)))
                 {
-                    let _ = write!(out, "    ; {name}");
+                    let _ = write!(row, "    ; {name}");
                 }
-                out.push('\n');
+                row.push('\n');
+                if max_bytes < usize::MAX
+                    && emitted_insns > 0
+                    && out.len() - start_pos + row.len() > max_bytes
+                {
+                    return Ok(Some(ip));
+                }
+                out.push_str(&row);
+                emitted_insns += 1;
             }
         }
         let block_id = fd_core::FgBlock::from_u32(index as u32);
@@ -657,7 +723,7 @@ pub fn disassemble(session: &Session, id: FuncId, out: &mut String) -> Result<()
             out.push('\n');
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 fn end_name(end: &BlockEnd) -> &'static str {

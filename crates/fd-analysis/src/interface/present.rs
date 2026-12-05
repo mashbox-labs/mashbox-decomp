@@ -825,8 +825,9 @@ fn call_args(
                 }
                 extra_passed = set;
             }
+            let stride: i64 = if rab == 4 { 4 } else { 8 };
             for k in 0..u32::from(shape.stack_slots) {
-                let off = rab + i64::from(abi.shadow_space) + 8 * i64::from(k);
+                let off = rab + i64::from(abi.shadow_space) + stride * i64::from(k);
                 stack_arg(off, None, out);
                 mark_unread(&shape, k, out);
             }
@@ -1130,8 +1131,9 @@ fn presented_args(
         }
     }
     let call_frame = call_frame_of(frame, &s.call_index, inst);
+    let stride: i64 = if abi.return_address_bytes == 4 { 4 } else { 8 };
     for k in 0..u32::from(shape.stack_slots) {
-        let off = i64::from(abi.return_address_bytes) + i64::from(abi.shadow_space) + 8 * i64::from(k);
+        let off = i64::from(abi.return_address_bytes) + i64::from(abi.shadow_space) + stride * i64::from(k);
         push_stack_arg(abi, frame, call_frame, false, off, None, out);
         mark_unread(&shape, k, out);
     }
@@ -1167,13 +1169,14 @@ fn push_stack_arg(
     out: &mut Interface,
 ) {
     let rab = i64::from(abi.return_address_bytes);
+    let stride: i64 = if rab == 4 { 4 } else { 8 };
     let position = call_frame.and_then(|c| if c.relative { Some(0) } else { c.sp }).map(|sp| sp + off - rab);
     let found = call_frame.and_then(|c| frame.call_args(c).iter().find(|a| Some(a.offset) == position));
     // A tail call's argument slot the function did not write still holds its own incoming
     // argument, which the callee gets unchanged.
     let passed_on = || {
         let position = position.filter(|_| tail && found.is_none())?;
-        frame.inputs.iter().find(|i| i.offset == position && i.size == 8).and_then(|i| i.load)
+        frame.inputs.iter().find(|i| i.offset == position && i.size == stride as u32).and_then(|i| i.load)
     };
     // No single store reaches the call (different stores on different paths, one before
     // another call), or a tail call hands on its own incoming argument: the slot's content at
@@ -1181,7 +1184,7 @@ fn push_stack_arg(
     let value = found.map(|a| a.value).or_else(passed_on);
     let slot = match (value, call_frame, position) {
         (None, Some(c), Some(position)) if !c.relative => {
-            let k = (off - rab - i64::from(abi.shadow_space)) / 8;
+            let k = (off - rab - i64::from(abi.shadow_space)) / stride;
             let written = (0..32).contains(&k) && c.written & (1 << k) != 0;
             let size = frame
                 .slots
@@ -1279,12 +1282,13 @@ pub(crate) fn place_variadic(
     mut place: impl FnMut(Loc),
 ) {
     let (mut ints, mut vecs) = proto_fixed_counts(abi, proto);
+    let stride: i64 = if abi.return_address_bytes == 4 { 4 } else { 8 };
     let first_stack = i64::from(abi.return_address_bytes) + i64::from(abi.shadow_space);
     let mut stack = proto
         .params
         .iter()
         .filter_map(|p| match p.loc {
-            Loc::Stack(off) => Some((off - first_stack) / 8 + 1),
+            Loc::Stack(off) => Some((off - first_stack) / stride + 1),
             Loc::Reg(_) => None,
         })
         .max()
@@ -1307,7 +1311,7 @@ pub(crate) fn place_variadic(
         match reg {
             Some(reg) => place(Loc::Reg(reg)),
             None => {
-                place(Loc::Stack(first_stack + 8 * stack));
+                place(Loc::Stack(first_stack + stride * stack));
                 stack += 1;
             }
         }
@@ -1496,14 +1500,18 @@ fn prefix(
                 push(reg, out, &mut s.walk);
             }
         }
-        last_int == Some(abi.int_args.len() - 1)
+        if abi.int_args.is_empty() { true } else { last_int == Some(abi.int_args.len() - 1) }
     };
     if full && let Some(call) = call_frame_of(frame, &s.call_index, inst) {
         let rab = i64::from(abi.return_address_bytes);
+        let stride: i64 = if rab == 4 { 4 } else { 8 };
         let sp = if call.relative { Some(0) } else { call.sp };
         let start = sp.map_or(0, |sp| sp + i64::from(abi.shadow_space));
-        let run =
-            frame.call_args(call).iter().enumerate().take_while(|(i, a)| a.offset == start + 8 * *i as i64);
+        let run = frame
+            .call_args(call)
+            .iter()
+            .enumerate()
+            .take_while(|(i, a)| a.offset == start + stride * *i as i64);
         for (_, arg) in run {
             let off = sp.map_or(0, |sp| arg.offset - sp + rab);
             out.args.push(Arg {
@@ -2788,27 +2796,29 @@ fn params(
         });
     }
     // Stack parameters: the incoming slots the function reads.
+    let stride: i64 = if abi.return_address_bytes == 4 { 4 } else { 8 };
+    let max_bits: u16 = (stride as u16) * 8;
     let top = frame
         .inputs
         .iter()
         .filter(|i| i.area == Area::Incoming && i.offset >= first)
-        .map(|i| (i.offset + i64::from(i.size.max(1)) - 1 - first) / 8)
+        .map(|i| (i.offset + i64::from(i.size.max(1)) - 1 - first) / stride)
         .chain((s.handed_stack != 0).then(|| i64::from(31 - s.handed_stack.leading_zeros())))
         .max();
     if let Some(top) = top.filter(|_| variadic.is_none()) {
         for slot in 0..=top.min(255) {
-            let off = first + 8 * slot;
+            let off = first + stride * slot;
             // The bytes of the slot's word the function reads (an input may cover two words:
             // a 16-byte copy of two parameters).
             let extent = frame
                 .inputs
                 .iter()
-                .filter(|i| i.offset < off + 8 && i.offset + i64::from(i.size) > off)
-                .map(|i| (i.offset + i64::from(i.size)).min(off + 8) - off)
+                .filter(|i| i.offset < off + stride && i.offset + i64::from(i.size) > off)
+                .map(|i| (i.offset + i64::from(i.size)).min(off + stride) - off)
                 .max();
             out.params.push(Param {
                 loc: Loc::Stack(off),
-                bits: extent.map_or(64, |bytes| ((bytes as u16) * 8).next_power_of_two().clamp(8, 64)),
+                bits: extent.map_or(max_bits, |bytes| ((bytes as u16) * 8).next_power_of_two().clamp(8, max_bits)),
                 class: ValueClass::Int,
                 evidence: Evidence::Proven,
                 used: extent.is_some(),
@@ -3210,15 +3220,16 @@ fn unread_values_from_parameters(func: &Function, abi: &AbiDesc, out: &mut Inter
 /// (`PresentScratch::handed_stack`): the jumper's parameters, which its callers pass.
 fn handed_stack(abi: &AbiDesc, out: &Interface) -> u32 {
     let first = i64::from(abi.return_address_bytes) + i64::from(abi.shadow_space);
+    let stride: i64 = if abi.return_address_bytes == 4 { 4 } else { 8 };
     let mut handed = 0u32;
     for call in out.calls.iter().filter(|c| c.tail) {
         for arg in out.call_args(call) {
             if let (None, Some((offset, _)), false) = (arg.value, arg.slot, arg.unread)
                 && offset >= first
-                && (offset - first) % 8 == 0
-                && (offset - first) / 8 < 32
+                && (offset - first) % stride == 0
+                && (offset - first) / stride < 32
             {
-                handed |= 1 << ((offset - first) / 8);
+                handed |= 1 << ((offset - first) / stride);
             }
         }
     }
@@ -3228,10 +3239,11 @@ fn handed_stack(abi: &AbiDesc, out: &Interface) -> u32 {
 /// The stack slots below `slots` that the function does not read (`ParamShape::stack_unread`).
 fn stack_unread(abi: &AbiDesc, frame: &FrameInfo, slots: u8) -> u32 {
     let first = i64::from(abi.return_address_bytes) + i64::from(abi.shadow_space);
+    let stride: i64 = if abi.return_address_bytes == 4 { 4 } else { 8 };
     let mut unread = 0u32;
     for k in 0..u32::from(slots).min(32) {
-        let lo = first + 8 * i64::from(k);
-        if !frame.inputs.iter().any(|i| i.offset < lo + 8 && i.offset + i64::from(i.size) > lo) {
+        let lo = first + stride * i64::from(k);
+        if !frame.inputs.iter().any(|i| i.offset < lo + stride && i.offset + i64::from(i.size) > lo) {
             unread |= 1 << k;
         }
     }
@@ -3315,7 +3327,8 @@ fn shape_of(abi: &AbiDesc, out: &Interface) -> ParamShape {
                 }
             }
             Loc::Stack(off) => {
-                let slot = ((off - first) / 8 + 1).clamp(0, 255) as u8;
+                let stride: i64 = if abi.return_address_bytes == 4 { 4 } else { 8 };
+                let slot = ((off - first) / stride + 1).clamp(0, 255) as u8;
                 shape.stack_slots = shape.stack_slots.max(slot);
             }
         }

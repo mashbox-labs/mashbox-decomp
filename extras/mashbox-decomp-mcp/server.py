@@ -128,6 +128,7 @@ TOOLS: list[dict[str, Any]] = [
             "properties": {
                 "target": {"type": "string", "description": "Name or 0x addr."},
                 "path": {"type": "string"},
+                "exact": {"type": "boolean"},
                 "addresses": {"type": "boolean"},
                 "max_bytes": {"type": "integer"},
                 "offset": {"type": "integer"},
@@ -142,7 +143,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "md_disasm",
-        "description": "Disassemble function window by name or 0x addr.",
+        "description": "Disassemble from func name or exact 0x addr; offset is byte offset from entry.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -731,6 +732,10 @@ def _format_decompile_response(res: dict[str, Any], target: str, token: int) -> 
     if meta_bits:
         parts.append("/* " + " | ".join(meta_bits) + " */")
 
+    if res.get("resolved_from"):
+        parts.append(
+            f"/* note: {res['resolved_from']} is inside {name} @ {addr}; pass exact=true to split/decompile at {res['resolved_from']} */"
+        )
     parts.append(text)
     if res.get("truncated"):
         nxt = res.get("next_offset")
@@ -845,6 +850,8 @@ def _handle_decompile(pool: WorkerPool, args: dict[str, Any]) -> str:
             raise
 
     params = _target_selector(target)
+    if args.get("exact"):
+        params["exact"] = True
     params["facts"] = True
     params["addresses"] = bool(args.get("addresses", False))
     params["max_bytes"] = max_bytes
@@ -861,13 +868,21 @@ def _handle_disasm(pool: WorkerPool, args: dict[str, Any]) -> str:
     worker = pool.get(args.get("path"))
     params = _target_selector(target)
     params["max_bytes"] = max(256, min(2_000_000, int(args.get("max_bytes", 30000))))
-    if args.get("offset"):
-        params["offset"] = max(0, int(args["offset"]))
+    off = args.get("offset")
+    if off is not None:
+        if isinstance(off, str) and _is_hex_addr(off.strip()):
+            params["offset"] = off.strip()
+        else:
+            params["offset"] = max(0, int(off))
     res = worker.call("disasm", params)
     text = res.get("text", "")
     if res.get("truncated"):
         nxt = res.get("next_offset")
-        text += f"\n; [truncated at offset={nxt}; call md_disasm(target={json.dumps(target.strip())}, offset={nxt})]\n"
+        nxt_addr = res.get("next_address")
+        if nxt_addr:
+            text += f"\n; [truncated at {nxt_addr} (byte offset {nxt}); call md_disasm(target={json.dumps(nxt_addr)}) or offset={nxt}]\n"
+        else:
+            text += f"\n; [truncated at offset={nxt}; call md_disasm(target={json.dumps(target.strip())}, offset={nxt})]\n"
     return text
 
 

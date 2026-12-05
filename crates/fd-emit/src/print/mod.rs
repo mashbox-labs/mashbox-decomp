@@ -274,7 +274,11 @@ impl Printer<'_> {
             return;
         }
         let abi = self.input.abi;
-        let word = i64::from(self.input.func.isa().ptr_bits / 8).max(1);
+        let word = if abi.return_address_bytes == 4 {
+            4
+        } else {
+            i64::from(self.input.func.isa().ptr_bits / 8).max(1)
+        };
         let offset = object.offset;
         let ret = i64::from(abi.return_address_bytes);
         let shadow = i64::from(abi.shadow_space);
@@ -560,7 +564,13 @@ impl Printer<'_> {
                         (None, None, loc) => {
                             let bits = match loc {
                                 ParamLoc::Reg(reg) => isa.reg_ty(reg).map_or(64, |ty| ty.bits()),
-                                ParamLoc::Stack(_) => u32::from(isa.ptr_bits),
+                                ParamLoc::Stack(_) => {
+                                    if self.input.abi.return_address_bytes == 4 {
+                                        32
+                                    } else {
+                                        u32::from(isa.ptr_bits)
+                                    }
+                                }
                             };
                             self.hint_type(param.ty, bits);
                             if !self.out.ends_with('*') {

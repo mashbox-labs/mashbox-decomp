@@ -67,7 +67,9 @@ pub use project::{
 pub use resident::{OpenStats, Rendered, Resident, Update};
 pub use run::RunOptions;
 pub use schedule::{Pass, Schedule};
-pub use session::{Error, FuncInfo, FuncOptions, Options, SelectError, Selector, Session, load_image, open};
+pub use session::{
+    Error, FuncInfo, FuncOptions, Options, SelectError, Selector, Session, load_image, open, open_exact,
+};
 pub use sink::{
     DirSink, Entry, FileSink, GLOBALS_FILE, MemorySink, NullSink, PRELUDE_FILE, STRUCTS_FILE, Sink,
     TYPES_FILE, function_file, looks_like_export, with_header_lines,
