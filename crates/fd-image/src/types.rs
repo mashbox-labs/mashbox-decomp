@@ -13,14 +13,40 @@ pub enum Format {
 /// Instruction set of the loaded image.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Arch {
+    X86,
     X86_64,
     Aarch64,
+}
+
+impl Arch {
+    /// Register/decoder bitness (32 for x86, 64 for x86-64 and AArch64).
+    pub const fn bitness(self) -> u32 {
+        match self {
+            Arch::X86 => 32,
+            Arch::X86_64 | Arch::Aarch64 => 64,
+        }
+    }
+
+    /// Pointer size in bytes (4 for x86, 8 for x86-64 and AArch64).
+    pub const fn pointer_size(self) -> usize {
+        match self {
+            Arch::X86 => 4,
+            Arch::X86_64 | Arch::Aarch64 => 8,
+        }
+    }
+
+    /// Whether the architecture belongs to the x86 family (32-bit or 64-bit).
+    pub const fn is_x86(self) -> bool {
+        matches!(self, Arch::X86 | Arch::X86_64)
+    }
 }
 
 /// Platform ABI family, which fixes the calling convention later stages assume.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Abi {
-    /// Microsoft x64 (PE).
+    /// Microsoft x86 (PE32).
+    Win32,
+    /// Microsoft x64 (PE32+).
     Win64,
     /// System V AMD64 (ELF: Linux and the other SysV systems).
     SysV,

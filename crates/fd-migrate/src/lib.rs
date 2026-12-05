@@ -1084,7 +1084,7 @@ fn is_instruction_start(image: &Image, program: &Program, id: FuncId, va: u64) -
         return false;
     };
     let len = ((end.0 - start.0) as usize).min(bytes.len());
-    let mut decoder = Decoder::with_ip(64, &bytes[..len], start.0, DecoderOptions::NONE);
+    let mut decoder = Decoder::with_ip(image.arch().bitness(), &bytes[..len], start.0, DecoderOptions::NONE);
     while decoder.can_decode() {
         let ip = decoder.ip();
         if ip == va {
@@ -1116,7 +1116,7 @@ fn instruction_index(image: &Image, program: &Program, id: FuncId, va: u64) -> O
             continue;
         };
         let len = (span as usize).min(bytes.len());
-        let mut decoder = Decoder::with_ip(64, &bytes[..len], start.0, DecoderOptions::NONE);
+        let mut decoder = Decoder::with_ip(image.arch().bitness(), &bytes[..len], start.0, DecoderOptions::NONE);
         while decoder.can_decode() {
             let ip = decoder.ip();
             if ip == va {
@@ -1148,7 +1148,7 @@ fn nth_instruction_va(image: &Image, program: &Program, id: FuncId, target_idx: 
             continue;
         };
         let len = (span as usize).min(bytes.len());
-        let mut decoder = Decoder::with_ip(64, &bytes[..len], start.0, DecoderOptions::NONE);
+        let mut decoder = Decoder::with_ip(image.arch().bitness(), &bytes[..len], start.0, DecoderOptions::NONE);
         while decoder.can_decode() {
             let ip = decoder.ip();
             if idx == target_idx {

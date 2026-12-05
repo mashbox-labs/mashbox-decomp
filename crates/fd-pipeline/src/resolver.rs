@@ -156,7 +156,7 @@ impl ImportSpecs {
         }
         let params = (params_start, self.params.len() as u32 - params_start);
         let flags = match arch {
-            Arch::X86_64 => STATUS_FLAG_SET,
+            Arch::X86 | Arch::X86_64 => STATUS_FLAG_SET,
             Arch::Aarch64 => fd_arm64::regs::STATUS_FLAG_SET,
         };
         let mut clobbers = RegSet::from_regs(clobbers).union(flags);

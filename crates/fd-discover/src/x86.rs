@@ -13,7 +13,7 @@ use crate::isa::{
 };
 use crate::program::Thunk;
 
-pub(crate) struct X86;
+pub(crate) struct X86<const BITNESS: u32 = 64>;
 
 pub(crate) struct X86Cursor<'a> {
     decoder: Decoder<'a>,
@@ -534,12 +534,12 @@ fn writes(access: OpAccess) -> bool {
     matches!(access, OpAccess::Write | OpAccess::CondWrite | OpAccess::ReadWrite | OpAccess::ReadCondWrite)
 }
 
-impl Isa for X86 {
+impl<const BITNESS: u32> Isa for X86<BITNESS> {
     type Cursor<'a> = X86Cursor<'a>;
 
     fn cursor<'a>(bytes: &'a [u8], va: u64) -> X86Cursor<'a> {
         X86Cursor {
-            decoder: Decoder::with_ip(64, bytes, va, DecoderOptions::NONE),
+            decoder: Decoder::with_ip(BITNESS, bytes, va, DecoderOptions::NONE),
             va,
             instr: Instruction::default(),
             scratch: false,
@@ -557,7 +557,7 @@ impl Isa for X86 {
             [0x90, ..] => 1,
             _ => {
                 let window = bytes.get(..15).unwrap_or(bytes);
-                let instr = Decoder::new(64, window, DecoderOptions::NONE).decode();
+                let instr = Decoder::new(BITNESS, window, DecoderOptions::NONE).decode();
                 let filler = match instr.mnemonic() {
                     Mnemonic::Nop | Mnemonic::Ud2 => true,
                     // `lea reg, [reg+0]`, the assembler's older multi-byte padding.
@@ -608,7 +608,7 @@ impl Isa for X86 {
     }
 
     fn thunk_shape(bytes: &[u8], va: u64) -> Option<Thunk> {
-        let mut decoder = Decoder::with_ip(64, bytes, va, DecoderOptions::NONE);
+        let mut decoder = Decoder::with_ip(BITNESS, bytes, va, DecoderOptions::NONE);
         let mut code = [Instruction::default(); 3];
         let mut len = 0;
         while decoder.can_decode() {
@@ -617,12 +617,19 @@ impl Isa for X86 {
             len += 1;
         }
         let direct = |j: &Instruction| {
-            matches!(j.code(), Code::Jmp_rel32_64 | Code::Jmp_rel8_64).then(|| Va(j.near_branch_target()))
+            matches!(
+                j.code(),
+                Code::Jmp_rel32_64 | Code::Jmp_rel8_64 | Code::Jmp_rel32_32 | Code::Jmp_rel8_32
+            )
+            .then(|| Va(j.near_branch_target()))
         };
         match &code[..len] {
-            [j] if j.code() == Code::Jmp_rm64
+            [j] if (j.code() == Code::Jmp_rm64
                 && j.op0_kind() == OpKind::Register
-                && j.op0_register() == Register::RAX =>
+                && j.op0_register() == Register::RAX)
+                || (j.code() == Code::Jmp_rm32
+                    && j.op0_kind() == OpKind::Register
+                    && j.op0_register() == Register::EAX) =>
             {
                 Some(Thunk::JumpRax)
             }
@@ -681,7 +688,7 @@ impl Isa for X86 {
     }
 
     fn block_effect(bytes: &[u8], va: u64, reg: u8, win64: bool) -> RegEffect {
-        let mut decoder = Decoder::with_ip(64, bytes, va, DecoderOptions::NONE);
+        let mut decoder = Decoder::with_ip(BITNESS, bytes, va, DecoderOptions::NONE);
         let mut factory = InstructionInfoFactory::new();
         let mut instr = Instruction::default();
         let mut effect = RegEffect::Keep;

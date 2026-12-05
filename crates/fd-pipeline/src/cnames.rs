@@ -259,7 +259,7 @@ impl Mnemonics {
                         None => continue,
                     },
                 };
-                let mut decoder = Decoder::with_ip(64, bytes, va.0, DecoderOptions::NONE);
+                let mut decoder = Decoder::with_ip(image.arch().bitness(), bytes, va.0, DecoderOptions::NONE);
                 if !decoder.can_decode() {
                     continue;
                 }

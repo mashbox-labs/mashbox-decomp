@@ -12,7 +12,7 @@ mod sem_int;
 mod sem_str;
 mod sem_vec;
 
-pub use abi::{SYSV, WIN64, call_sets};
+pub use abi::{SYSV, WIN32, WIN64, call_sets};
 /// The mnemonics [`LiftScratch::unlifted`] counts by.
 pub use iced_x86::Mnemonic;
 pub use lift::{

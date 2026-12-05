@@ -596,7 +596,7 @@ pub fn disassemble(session: &Session, id: FuncId, out: &mut String) -> Result<()
                 off += 4;
             }
         } else {
-            let mut decoder = Decoder::with_ip(64, bytes, block.start.0, DecoderOptions::NONE);
+            let mut decoder = Decoder::with_ip(image.arch().bitness(), bytes, block.start.0, DecoderOptions::NONE);
             while decoder.can_decode() {
                 decoder.decode_out(&mut instruction);
                 line.clear();

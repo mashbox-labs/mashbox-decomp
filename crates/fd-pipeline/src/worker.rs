@@ -1535,11 +1535,12 @@ impl Worker {
             &self.resolver,
         );
         match image.arch() {
-            fd_image::Arch::X86_64 => {
+            fd_image::Arch::X86 | fd_image::Arch::X86_64 => {
                 let options = LiftOptions {
                     all_flags: false,
                     resolver: Some(&resolver),
                     through_rax: &session.through_rax,
+                    bitness: image.arch().bitness(),
                 };
                 self.stats.lift = fd_x86::lift_with(
                     &self.graph,

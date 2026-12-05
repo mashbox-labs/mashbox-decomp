@@ -416,7 +416,7 @@ fn instruction_start(image: &Image, program: &Program, id: FuncId, va: u64) -> b
     }
     let Some(bytes) = image.bytes_from(start.0) else { return false };
     let len = ((end.0 - start.0) as usize).min(bytes.len());
-    let mut decoder = Decoder::with_ip(64, &bytes[..len], start.0, DecoderOptions::NONE);
+    let mut decoder = Decoder::with_ip(image.arch().bitness(), &bytes[..len], start.0, DecoderOptions::NONE);
     while decoder.can_decode() {
         let ip = decoder.ip();
         if ip == va {
@@ -475,7 +475,7 @@ pub fn fingerprint(image: &Image, program: &Program, id: FuncId) -> (String, u64
             }
             continue;
         }
-        let mut decoder = Decoder::with_ip(64, &bytes[..len], start.0, DecoderOptions::NONE);
+        let mut decoder = Decoder::with_ip(image.arch().bitness(), &bytes[..len], start.0, DecoderOptions::NONE);
         while decoder.can_decode() {
             let i = decoder.decode();
             mix(i.code() as u64);

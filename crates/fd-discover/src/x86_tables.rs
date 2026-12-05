@@ -871,14 +871,15 @@ pub(crate) fn resolve<'a>(
         overflow: false,
         info: InstructionInfoFactory::new(),
         reg_facts: facts,
-        win64: image.abi() == Abi::Win64,
+        win64: matches!(image.abi(), Abi::Win64 | Abi::Win32),
         returned: Vec::new(),
     };
+    let bitness = image.arch().bitness();
     let mut instr = Instruction::default();
     let mut target = None;
     for (i, block) in chain.iter().enumerate() {
         let Some((bytes, va)) = code(block.start, block.end) else { return unresolved };
-        let mut decoder = Decoder::with_ip(64, bytes, va, DecoderOptions::NONE);
+        let mut decoder = Decoder::with_ip(bitness, bytes, va, DecoderOptions::NONE);
         while decoder.can_decode() {
             decoder.decode_out(&mut instr);
             if instr.is_invalid() {

@@ -84,7 +84,7 @@ pub(crate) fn is_address(arch: fd_image::Arch, view: &View<'_>, at: Va, value: u
     if bytes.is_empty() {
         return false;
     }
-    let mut decoder = Decoder::with_ip(64, &bytes[..bytes.len().min(15)], at.0, DecoderOptions::NONE);
+    let mut decoder = Decoder::with_ip(arch.bitness(), &bytes[..bytes.len().min(15)], at.0, DecoderOptions::NONE);
     let ins = decoder.decode();
     if ins.is_invalid() {
         return false;
@@ -198,7 +198,7 @@ pub(crate) fn derived_bases(arch: fd_image::Arch, view: &View<'_>, at: Va, value
         }
         return bases;
     }
-    let mut decoder = Decoder::with_ip(64, &bytes[..bytes.len().min(15)], at.0, DecoderOptions::NONE);
+    let mut decoder = Decoder::with_ip(arch.bitness(), &bytes[..bytes.len().min(15)], at.0, DecoderOptions::NONE);
     let ins = decoder.decode();
     if ins.is_invalid() {
         return [0; 2];

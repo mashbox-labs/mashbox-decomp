@@ -185,7 +185,7 @@ impl ConstIndex {
                             Bytes::Mapped(b) => b,
                             _ => continue,
                         };
-                        let mut decoder = Decoder::with_ip(64, bytes, start.0, DecoderOptions::NONE);
+                        let mut decoder = Decoder::with_ip(image.arch().bitness(), bytes, start.0, DecoderOptions::NONE);
                         while decoder.can_decode() {
                             decoder.decode_out(&mut insn);
                             if insn.is_invalid() {
@@ -313,7 +313,7 @@ pub fn format_insn(image: &Image, addr: u64, len: u8) -> String {
         Bytes::Mapped(b) => b,
         _ => return String::new(),
     };
-    let mut decoder = Decoder::with_ip(64, bytes, addr, DecoderOptions::NONE);
+    let mut decoder = Decoder::with_ip(image.arch().bitness(), bytes, addr, DecoderOptions::NONE);
     if !decoder.can_decode() {
         return String::new();
     }
@@ -1557,7 +1557,7 @@ fn scan_code_mmio_and_ioctls(
                         Bytes::Mapped(b) => b,
                         _ => continue,
                     };
-                    let mut decoder = Decoder::with_ip(64, bytes, start.0, DecoderOptions::NONE);
+                    let mut decoder = Decoder::with_ip(image.arch().bitness(), bytes, start.0, DecoderOptions::NONE);
                     while decoder.can_decode() {
                         decoder.decode_out(&mut insn);
                         if insn.is_invalid() {

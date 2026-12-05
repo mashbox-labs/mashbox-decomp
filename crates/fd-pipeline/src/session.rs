@@ -217,7 +217,7 @@ pub struct Session {
 /// The ISA descriptor for an image architecture.
 pub(crate) fn isa_for(arch: fd_image::Arch) -> &'static fd_ir::IsaDesc {
     match arch {
-        fd_image::Arch::X86_64 => &fd_x86::ISA,
+        fd_image::Arch::X86 | fd_image::Arch::X86_64 => &fd_x86::ISA,
         fd_image::Arch::Aarch64 => &fd_arm64::ISA,
     }
 }
@@ -225,7 +225,7 @@ pub(crate) fn isa_for(arch: fd_image::Arch) -> &'static fd_ir::IsaDesc {
 /// The default call write/clobber sets for an image architecture and ABI.
 pub(crate) fn call_sets_for(arch: fd_image::Arch, abi: &AbiDesc) -> (fd_ir::RegSet, fd_ir::RegSet) {
     match arch {
-        fd_image::Arch::X86_64 => fd_x86::call_sets(abi),
+        fd_image::Arch::X86 | fd_image::Arch::X86_64 => fd_x86::call_sets(abi),
         fd_image::Arch::Aarch64 => fd_arm64::call_sets(abi),
     }
 }
@@ -276,6 +276,10 @@ impl Session {
             None => image.toolchain(),
         };
         let (abi, library): (&'static AbiDesc, _) = match (image.arch(), image.abi()) {
+            (fd_image::Arch::X86, Abi::Win32) => {
+                (&fd_x86::WIN32, Some(Library::for_abi(fd_libdata::Abi::Win64)))
+            }
+            (fd_image::Arch::X86, _) => (&fd_x86::WIN32, None),
             (fd_image::Arch::X86_64, Abi::Win64) => {
                 (&fd_x86::WIN64, Some(Library::for_abi(fd_libdata::Abi::Win64)))
             }

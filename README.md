@@ -1,6 +1,6 @@
 # mashbox-decomp
 
-A static decompiler and reverse-engineering toolkit written in Rust for x86-64 and AArch64 (Apple Silicon) binaries, kernel drivers, and GPU firmware containers. It turns PE, ELF, Mach-O, Linux `.ko` (including `.ko.zst` and `.ko.xz`), and Windows `.sys` images into C-like pseudocode, with a resident JSON session and one 8-tool MCP server (`<= 1,100` schema tokens) for coding agents.
+A static decompiler and reverse-engineering toolkit written in Rust for x86 (PE32), x86-64, and AArch64 (Apple Silicon) binaries, kernel drivers, and GPU firmware containers. It turns PE (PE32 and PE32+), ELF, Mach-O, Linux `.ko` (including `.ko.zst` and `.ko.xz`), and Windows `.sys` images into C-like pseudocode, with a resident JSON session and one 8-tool MCP server (`<= 1,100` schema tokens) for coding agents.
 
 `mashbox-decomp` is a soft fork of [DimitriFourny/fast-decomp](https://github.com/DimitriFourny/fast-decomp) (MIT license), extending the core decompiler for kernel drivers, AArch64/Mach-O, hardware/MMIO navigation, multi-layer call-tree decompilation, binary diffing, GPU container inspection, verified IR deobfuscation, static SSA dataflow slicing, dynamic trace diffing, oracle-verified C11 extraction, patch-day project migration, read-only code-signature/hardening inspection, and C register header ingestion while staying close to upstream for clean rebases.
 
@@ -48,7 +48,7 @@ int32_t nv_probe_regs(void *a1, uint32_t a2)
 
 ## Capabilities
 
-- **Architectures and formats:** x86-64 and AArch64 (`arm64` / `arm64e` universal Mach-O, ELF64, PE32+). Loads linked executables, shared libraries, Linux relocatable kernel modules (`.ko`, `.ko.zst`, `.ko.xz` with section relocation resolution), and Windows native kernel drivers (`.sys`).
+- **Architectures and formats:** x86 (PE32), x86-64, and AArch64 (`arm64` / `arm64e` universal Mach-O, ELF64, PE32, PE32+). Loads linked executables, shared libraries, Linux relocatable kernel modules (`.ko`, `.ko.zst`, `.ko.xz` with section relocation resolution), and Windows native kernel drivers (`.sys`, 32-bit and 64-bit).
 - **Multi-layer call-tree exploration:** `hot-trees` ranks the busiest call subtrees across the whole binary (separating entry dispatchers from core hubs). `decompile-tree` walks up to 5 layers deep, scores branches by activity, and returns an ASCII heatmap plus bundled C pseudocode in one call. `call-path` finds shortest call chains from an entry point to a function or imported API and optionally decompiles every function on the path.
 - **Hardware and driver search:** `hw-scan` maps MMIO/PCI/DMA/IRQ/IOCTL/firmware API touchpoints, base+displacement register clusters, IOCTL dispatchers, and pointer/PCI-ID tables. `search-const` searches decoded instructions for exact constants or BAR address ranges. `search-bytes` runs masked IDA/Ghidra-style hex pattern scans (`48 8b ?? ?? 00`). `read-mem` inspects mapped memory as hex, integers, resolved 64-bit pointers, ASCII, or UTF-16.
 - **Binary diff and GPU/firmware containers:** `diff` compares two binaries by function name, code hash, and structural/semantic features (constants, MMIO, strings, callees) and prints per-function unified C diffs. `container` inspects and extracts CUDA fatbins/cubins/PTX, AMDGPU/HSACO and Clang offload bundles, PCI Option ROMs, and NVIDIA VBIOS BIT tables.

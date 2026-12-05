@@ -36,6 +36,27 @@ pub static SYSV: AbiDesc = AbiDesc {
     entry_values: &[(DF, 0)],
 };
 
+/// Windows x86 (PE32: cdecl/stdcall/thiscall baseline; stack arguments above the 4-byte return address).
+pub static WIN32: AbiDesc = AbiDesc {
+    name: "win32",
+    int_args: &[],
+    vec_args: &[],
+    args_share_positions: false,
+    int_results: &[RAX, RDX],
+    vec_results: &[XMM0],
+    callee_saved: RegSet::from_regs(&[RBX, RBP, RSI, RDI, R12, R13, R14, R15]),
+    sp: RSP,
+    shadow_space: 0,
+    red_zone: 0,
+    call_clobbers: RegSet::from_regs(&[RAX, RCX, RDX, R8, R9, R10, R11])
+        .union(XMM_ALL)
+        .union(COMMON_CLOBBERS),
+    stack_align: 4,
+    return_address_bytes: 4,
+    link: None,
+    entry_values: &[(DF, 0)],
+};
+
 /// Windows x64.
 pub static WIN64: AbiDesc = AbiDesc {
     name: "win64",

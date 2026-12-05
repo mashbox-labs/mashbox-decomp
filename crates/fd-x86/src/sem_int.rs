@@ -74,7 +74,7 @@ impl Lifter<'_, '_> {
             M::Test => self.logic(Op::And, false),
             M::Push => self.push(),
             M::Pop => self.pop(),
-            M::Leave if ins.code() == Code::Leaveq => self.leave(),
+            M::Leave if matches!(ins.code(), Code::Leaveq | Code::Leaved) => self.leave(),
             M::Enter if ins.code() == Code::Enterq_imm16_imm8 => self.enter(),
             M::Xchg => {
                 let (a, b) = (self.read(0)?, self.read(1)?);
@@ -599,7 +599,7 @@ impl Lifter<'_, '_> {
     fn push(&mut self) -> R {
         // The operand is read before RSP changes (`push rsp` stores the old value).
         let value = self.read(0)?;
-        if !matches!(self.b.ty(value).bits(), 16 | 64) {
+        if !matches!(self.b.ty(value).bits(), 16 | 32 | 64) {
             return Err(Bail);
         }
         self.push_value(value);
@@ -608,7 +608,7 @@ impl Lifter<'_, '_> {
 
     fn pop(&mut self) -> R {
         let bits = self.op_bits(0)?;
-        if !matches!(bits, 16 | 64) {
+        if !matches!(bits, 16 | 32 | 64) {
             return Err(Bail);
         }
         let sp = self.get(RSP);
@@ -622,9 +622,15 @@ impl Lifter<'_, '_> {
 
     fn leave(&mut self) -> R {
         let bp = self.get(RBP);
-        let saved = self.b.load(Ty::I64, bp);
-        let eight = self.c(Ty::I64, 8);
-        let sp = self.b.add(bp, eight);
+        let is_32 = self.ins.code() == Code::Leaved;
+        let saved = if is_32 {
+            let v = self.b.load(Ty::I32, bp);
+            self.b.zext(Ty::I64, v)
+        } else {
+            self.b.load(Ty::I64, bp)
+        };
+        let step = self.c(Ty::I64, if is_32 { 4 } else { 8 });
+        let sp = self.b.add(bp, step);
         self.set(RSP, sp);
         self.set(RBP, saved);
         Ok(())

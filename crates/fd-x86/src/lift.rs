@@ -80,6 +80,8 @@ pub struct LiftOptions<'r> {
     /// is a call through `rax`: the stub pushes nothing and jumps there with the return
     /// address in place, so the two are the same transfer.
     pub through_rax: &'r [Va],
+    /// Decoder bitness (32 for x86, 64 for x86-64). `0` defaults to `64`.
+    pub bitness: u32,
 }
 
 impl fmt::Debug for LiftOptions<'_> {
@@ -235,7 +237,8 @@ pub fn lift_with<'c>(
     out.va = graph.entry();
     scratch.diagnostics.clear();
     let t = fd_core::phase!("lift.decode");
-    decode(graph, code, scratch);
+    let bitness = if options.bitness == 32 { 32 } else { 64 };
+    decode(graph, code, scratch, bitness);
     drop(t);
     let t = fd_core::phase!("lift.flags");
     if options.all_flags {
@@ -279,7 +282,7 @@ fn ir_block(block: FgBlock) -> Block {
 
 /// Decodes every block into `scratch.insts`, recording where a block's bytes are missing, do not
 /// decode, or decode past the block's end. A run of adjacent blocks shares one decoder.
-fn decode<'c>(graph: &FuncGraph, code: &impl CodeSource<'c>, scratch: &mut LiftScratch) {
+fn decode<'c>(graph: &FuncGraph, code: &impl CodeSource<'c>, scratch: &mut LiftScratch, bitness: u32) {
     scratch.insts.clear();
     scratch.infos.clear();
     scratch.blocks.clear();
@@ -296,7 +299,7 @@ fn decode<'c>(graph: &FuncGraph, code: &impl CodeSource<'c>, scratch: &mut LiftS
         let length = |from: Va, to: Va| usize::try_from(to.0.saturating_sub(from.0)).unwrap_or(usize::MAX);
         match code.code(base, length(base, run[run.len() - 1].end)) {
             Some(bytes) => {
-                let mut decoder = Decoder::with_ip(64, bytes, base.0, DecoderOptions::NONE);
+                let mut decoder = Decoder::with_ip(bitness, bytes, base.0, DecoderOptions::NONE);
                 for block in run {
                     decode_block(Some((&mut decoder, base)), block.start, block.end, scratch);
                 }
@@ -307,7 +310,7 @@ fn decode<'c>(graph: &FuncGraph, code: &impl CodeSource<'c>, scratch: &mut LiftS
                     match code.code(block.start, length(block.start, block.end)) {
                         Some(bytes) => {
                             let mut decoder =
-                                Decoder::with_ip(64, bytes, block.start.0, DecoderOptions::NONE);
+                                Decoder::with_ip(bitness, bytes, block.start.0, DecoderOptions::NONE);
                             decode_block(Some((&mut decoder, block.start)), block.start, block.end, scratch);
                         }
                         None => decode_block(None, block.start, block.end, scratch),
@@ -464,7 +467,7 @@ fn is_near_jmp(ins: &Instruction) -> bool {
 }
 
 fn is_near_ret(ins: &Instruction) -> bool {
-    matches!(ins.code(), Code::Retnq | Code::Retnq_imm16)
+    matches!(ins.code(), Code::Retnq | Code::Retnq_imm16 | Code::Retnd | Code::Retnd_imm16)
 }
 
 /// An instruction that jumps when a condition holds: `jcc`, `jrcxz`, `jecxz`, `loop*`.
@@ -715,7 +718,11 @@ fn lift_call(lifter: &mut Lifter<'_, '_>, site: Option<&CallSite>, last_noreturn
 
 /// `ret` / `ret n`: the instruction's own stack adjustment, then `Return`.
 fn lift_ret(lifter: &mut Lifter<'_, '_>) -> Outcome {
-    let extra = if lifter.ins.code() == Code::Retnq_imm16 { u64::from(lifter.ins.immediate16()) } else { 0 };
+    let extra = if matches!(lifter.ins.code(), Code::Retnq_imm16 | Code::Retnd_imm16) {
+        u64::from(lifter.ins.immediate16())
+    } else {
+        0
+    };
     let sp = lifter.get(RSP);
     let amount = lifter.c(Ty::I64, 8 + extra);
     let sp = lifter.b.add(sp, amount);

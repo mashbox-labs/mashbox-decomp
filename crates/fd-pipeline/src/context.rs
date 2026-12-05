@@ -33,7 +33,7 @@ impl AnalysisFacts {
         // System V x86-64: `fs:0x28`; Linux AArch64: `tpidr_el0 + 0x28`.
         if image.abi() == Abi::SysV {
             match image.arch() {
-                Arch::X86_64 => {
+                Arch::X86 | Arch::X86_64 => {
                     sources.push(CanarySource::Tls { base: fd_x86::regs::FS_BASE, offset: 0x28 });
                 }
                 Arch::Aarch64 => {

@@ -181,8 +181,13 @@ pub fn discover(image: &Image, options: &Options<'_>) -> Result<Program, Discove
 /// [`discover`], also returning how long each phase took.
 pub fn discover_timed(image: &Image, options: &Options<'_>) -> Result<(Program, Timings), DiscoverError> {
     match image.arch() {
+        Arch::X86 => {
+            let mut driver = driver::Driver::<x86::X86<32>>::new(image, options);
+            driver.run(options);
+            Ok(driver.finish())
+        }
         Arch::X86_64 => {
-            let mut driver = driver::Driver::<x86::X86>::new(image, options);
+            let mut driver = driver::Driver::<x86::X86<64>>::new(image, options);
             driver.run(options);
             Ok(driver.finish())
         }

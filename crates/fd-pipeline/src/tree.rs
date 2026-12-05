@@ -169,7 +169,7 @@ impl ActivityIndex {
                             Bytes::Mapped(b) => b,
                             _ => continue,
                         };
-                        let mut decoder = Decoder::with_ip(64, bytes, start.0, DecoderOptions::NONE);
+                        let mut decoder = Decoder::with_ip(image.arch().bitness(), bytes, start.0, DecoderOptions::NONE);
                         while decoder.can_decode() {
                             decoder.decode_out(&mut insn);
                             if insn.is_invalid() {
