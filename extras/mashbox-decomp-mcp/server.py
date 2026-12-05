@@ -734,7 +734,7 @@ def _format_decompile_response(res: dict[str, Any], target: str, token: int) -> 
 
     if res.get("resolved_from"):
         parts.append(
-            f"/* note: {res['resolved_from']} is inside {name} @ {addr}; pass exact=true to split/decompile at {res['resolved_from']} */"
+            f"/* note: {res['resolved_from']} is inside {name} @ {addr}; pass exact=true (or target='exact:{res['resolved_from']}') to split/decompile at {res['resolved_from']} */"
         )
     parts.append(text)
     if res.get("truncated"):
@@ -849,8 +849,13 @@ def _handle_decompile(pool: WorkerPool, args: dict[str, Any]) -> str:
                 )
             raise
 
-    params = _target_selector(target)
-    if args.get("exact"):
+    raw_target = target.strip()
+    exact_flag = bool(args.get("exact"))
+    if raw_target.lower().startswith("exact:"):
+        raw_target = raw_target[6:].strip()
+        exact_flag = True
+    params = _target_selector(raw_target)
+    if exact_flag:
         params["exact"] = True
     params["facts"] = True
     params["addresses"] = bool(args.get("addresses", False))

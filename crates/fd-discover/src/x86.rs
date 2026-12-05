@@ -30,6 +30,10 @@ pub(crate) struct X86Cursor<'a> {
     /// The constants `rax`, `rcx` and `rdx` hold, as far as the straight-line decode since the
     /// last `seek` shows (before the instruction just decoded when it is a call or a jump).
     constants: [Option<(u64, u64)>; 3],
+    /// Most recent 2 pushed values on 32-bit x86 (`pushed[0]` = `[esp+0]`, `pushed[1]` = `[esp+4]`)
+    /// so `GetCurrentProcess -> push eax -> TerminateProcess` and `RaiseException` are recognised.
+    pushed: [Option<(u64, u64)>; 2],
+    bitness: u32,
     /// The instruction just decoded is a call: the next decode forgets the constants, unless
     /// the caller said what the call returned.
     after_call: bool,
@@ -53,6 +57,18 @@ impl X86Cursor<'_> {
     fn track_constants(&mut self) {
         let instr = &self.instr;
         let mnemonic = instr.mnemonic();
+        if self.bitness == 32 && mnemonic == Mnemonic::Push {
+            let at = instr.ip();
+            let val = match instr.op0_kind() {
+                OpKind::Register => tracked(instr.op0_register()).and_then(|s| self.constants[s]),
+                OpKind::Immediate8to32 | OpKind::Immediate32 => {
+                    Some(((instr.immediate(0) as u32 as i32) as i64 as u64, at))
+                }
+                _ => None,
+            };
+            self.pushed = [val, self.pushed[0]];
+            return;
+        }
         if self.constants == [None; 3] && !matches!(mnemonic, Mnemonic::Mov | Mnemonic::Xor | Mnemonic::Or) {
             return;
         }
@@ -154,6 +170,7 @@ impl Cursor for X86Cursor<'_> {
         self.scratch = false;
         self.loaded = None;
         self.constants = [None; 3];
+        self.pushed = [None; 2];
         self.after_call = false;
     }
 
@@ -161,6 +178,7 @@ impl Cursor for X86Cursor<'_> {
     fn step(&mut self) -> Step {
         if std::mem::take(&mut self.after_call) {
             self.constants = [None; 3];
+            self.pushed = [None; 2];
         }
         self.decoder.decode_out(&mut self.instr);
         let instr = &self.instr;
@@ -209,12 +227,16 @@ impl Cursor for X86Cursor<'_> {
     }
 
     fn argument_constant(&self, index: usize) -> Option<(u64, u64)> {
+        if self.bitness == 32 {
+            return self.pushed.get(index).copied().flatten();
+        }
         // `rcx`, `rdx`: the convention of a PE's imports.
         self.constants.get(index + 1).copied().flatten()
     }
 
     fn set_result(&mut self, value: u64) {
         self.constants = [Some((value, self.instr.ip())), None, None];
+        self.pushed = [None; 2];
         self.after_call = false;
     }
 
@@ -574,6 +596,8 @@ impl<const BITNESS: u32> Isa for X86<BITNESS> {
             loaded: None,
             call_slot: None,
             constants: [None; 3],
+            pushed: [None; 2],
+            bitness: BITNESS,
             after_call: false,
         }
     }

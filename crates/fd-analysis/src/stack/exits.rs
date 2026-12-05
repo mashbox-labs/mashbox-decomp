@@ -389,13 +389,9 @@ impl Locate<'_> {
             },
             Some(sp) => {
                 let addr = func.args(store)[0];
-                let off = if addr == sp {
-                    Some(0)
-                } else if func.op(addr) == Op::Add && func.args(addr)[0] == sp {
-                    func.const_u64(func.args(addr)[1]).map(|c| c as i64)
-                } else {
-                    None
-                };
+                let (sp_base, sp_off) = base_const_offset(func, sp);
+                let (addr_base, addr_off) = base_const_offset(func, addr);
+                let off = (sp_base == addr_base).then(|| addr_off.wrapping_sub(sp_off));
                 match off {
                     Some(lo) => Place::At { lo, hi: lo.saturating_add(size), exact: true },
                     None => Place::Elsewhere,
@@ -403,6 +399,40 @@ impl Locate<'_> {
             }
         }
     }
+}
+
+/// Decomposes `inst` into `(base, offset)` by peeling `Add`/`Sub` with integer constants (up to 32
+/// steps), so consecutive `push` stores (`sp0 - 4`, `sp0 - 8`, `sp0 - 12`) resolve relative to
+/// `sp_call = sp0 - 12` even when `sp0` is `Val::Derived`.
+fn base_const_offset(func: &Function, mut inst: Inst) -> (Inst, i64) {
+    let mut off = 0i64;
+    for _ in 0..32 {
+        let args = func.args(inst);
+        match func.op(inst) {
+            Op::Add if args.len() == 2 => {
+                if let Some(c) = func.const_u64(args[1]) {
+                    off = off.wrapping_add(c as i64);
+                    inst = args[0];
+                    continue;
+                }
+                if let Some(c) = func.const_u64(args[0]) {
+                    off = off.wrapping_add(c as i64);
+                    inst = args[1];
+                    continue;
+                }
+            }
+            Op::Sub if args.len() == 2 => {
+                if let Some(c) = func.const_u64(args[1]) {
+                    off = off.wrapping_sub(c as i64);
+                    inst = args[0];
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        break;
+    }
+    (inst, off)
 }
 
 /// Argument positions looked at per call (the fifth to the twentieth argument on Win64).

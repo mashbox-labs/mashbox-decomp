@@ -239,12 +239,14 @@ impl ImportSpecs {
                         break;
                     }
                 };
-                match pop {
-                    None => pop = Some(this_pop),
-                    Some(prev) if prev == this_pop => {}
-                    Some(_) => {
-                        consistent = false;
-                        break;
+                if this_pop > 0 {
+                    match pop {
+                        None => pop = Some(this_pop),
+                        Some(prev) if prev == this_pop => {}
+                        Some(_) => {
+                            consistent = false;
+                            break;
+                        }
                     }
                 }
             }
