@@ -57,6 +57,8 @@ struct ImportSpec {
     /// `ImportSpecs::ctypes[..]`: the C types of the parameters, as the type stage reads them.
     ctypes: (u32, u32),
     ret_ctype: Option<CType>,
+    /// Bytes popped by a Win32 `stdcall` callee on return (`0` for cdecl/SysV/Win64/variadic).
+    stack_pop: u16,
 }
 
 /// The call facts of every import of the image, built once per session.
@@ -69,6 +71,9 @@ pub struct ImportSpecs {
     recognised: Vec<(FuncId, u32)>,
     /// Functions of the image recognised as runtime helpers, sorted by function.
     helpers: Vec<(FuncId, ImportSpec)>,
+    /// Per-function Win32 `ret imm16` stack pop bytes (`func_stack_pops[id.index()]`), populated
+    /// once on `Arch::X86` images.
+    func_stack_pops: Vec<u16>,
     params: Vec<ProtoParam>,
     reads: Vec<RegId>,
     ctypes: Vec<CType>,
@@ -130,7 +135,7 @@ impl ImportSpecs {
                 let identity = lib.is_some() || !import.version.is_empty();
                 library.and_then(|library| {
                     let proto = library.lookup(lookup_name, lib)?;
-                    out.place(library, proto, abi, identity, (dflt_writes, dflt_clobbers))
+                    out.place(library, proto, abi, lib, identity, (dflt_writes, dflt_clobbers))
                 })
             };
             out.specs.push(spec);
@@ -180,7 +185,77 @@ impl ImportSpecs {
             lift: true,
             ctypes: (self.ctypes.len() as u32, 0),
             ret_ctype: None,
+            stack_pop: 0,
         }
+    }
+
+    /// Scans returning blocks of every discovered `Arch::X86` function for `ret imm16` so
+    /// callers of local Win32 `stdcall`/`thiscall`/`fastcall` functions keep an exact stack
+    /// pointer across calls and loops.
+    pub fn compute_func_stack_pops(&mut self, image: &Image, program: &Program) {
+        self.func_stack_pops.clear();
+        if image.arch() != Arch::X86 {
+            return;
+        }
+        self.func_stack_pops.resize(program.num_functions(), 0);
+        let mut builder = fd_core::FuncGraphBuilder::new();
+        let mut graph = FuncGraph::new();
+        let mut ins = iced_x86::Instruction::default();
+        for f in program.functions() {
+            if f.thunk_import().is_some() {
+                continue;
+            }
+            if f.graph(&mut builder, &mut graph).is_err() {
+                continue;
+            }
+            let mut pop: Option<u16> = None;
+            let mut consistent = true;
+            for block in graph.blocks().iter() {
+                if block.end_kind != BlockEnd::Return {
+                    continue;
+                }
+                let len = block.end.0.saturating_sub(block.start.0);
+                let fd_image::Bytes::Mapped(bytes) = image.bytes_at(block.start.0, len) else {
+                    consistent = false;
+                    break;
+                };
+                // Decode the block to read its final `ret` / `ret imm16` instruction.
+                let mut decoder =
+                    iced_x86::Decoder::with_ip(32, bytes, block.start.0, iced_x86::DecoderOptions::NONE);
+                let mut found = false;
+                while decoder.can_decode() {
+                    decoder.decode_out(&mut ins);
+                    found = true;
+                }
+                if !found {
+                    consistent = false;
+                    break;
+                }
+                let this_pop = match ins.code() {
+                    iced_x86::Code::Retnd_imm16 => ins.immediate16(),
+                    iced_x86::Code::Retnd => 0,
+                    _ => {
+                        consistent = false;
+                        break;
+                    }
+                };
+                match pop {
+                    None => pop = Some(this_pop),
+                    Some(prev) if prev == this_pop => {}
+                    Some(_) => {
+                        consistent = false;
+                        break;
+                    }
+                }
+            }
+            if consistent && let Some(bytes) = pop.filter(|&b| b > 0 && b % 4 == 0) {
+                self.func_stack_pops[f.id().index()] = bytes;
+            }
+        }
+    }
+
+    fn func_stack_pop(&self, id: FuncId) -> u16 {
+        self.func_stack_pops.get(id.index()).copied().unwrap_or(0)
     }
 
     /// Functions of the image recognised as runtime helpers without a name: a statically linked
@@ -213,6 +288,7 @@ impl ImportSpecs {
         library: &'static Library,
         proto: &'static Prototype,
         abi: &AbiDesc,
+        dll: Option<&str>,
         identity: bool,
         dflt: (RegSet, RegSet),
     ) -> Option<ImportSpec> {
@@ -229,8 +305,9 @@ impl ImportSpecs {
             this.ctypes.truncate(ctypes_start);
         };
         let rab = i64::from(abi.return_address_bytes);
+        let stride: i64 = if rab == 4 { 4 } else { 8 };
         let first_stack = rab + i64::from(abi.shadow_space);
-        let (mut ints, mut vecs, mut stack) = (0usize, 0usize, 0i64);
+        let (mut ints, mut vecs, mut stack_off) = (0usize, 0usize, first_stack);
         for param in library.params(proto) {
             let Some((class, bits)) = classify(types, library, param.ty, abi) else {
                 rollback(self);
@@ -254,14 +331,22 @@ impl ImportSpecs {
                     Loc::Reg(reg)
                 }
                 None => {
-                    stack += 1;
-                    Loc::Stack(first_stack + 8 * (stack - 1))
+                    let loc = Loc::Stack(stack_off);
+                    let raw_bytes = i64::from(bits.div_ceil(8)).max(stride);
+                    let aligned = (raw_bytes + stride - 1) / stride * stride;
+                    stack_off += aligned;
+                    loc
                 }
             };
             self.params.push(ProtoParam { loc, bits, class, name: param.name });
             let ctype = self.ctype(library, types, param.ty);
             self.ctypes.push(ctype);
         }
+        let stack_pop = if rab == 4 && !proto.variadic && is_win32_stdcall_dll(dll) {
+            u16::try_from(stack_off - first_stack).unwrap_or(0)
+        } else {
+            0
+        };
         if proto.variadic {
             // Every further candidate register may carry an argument; System V passes the number
             // of vector registers used in `al`.
@@ -317,6 +402,7 @@ impl ImportSpecs {
             lift: identity,
             ctypes: (ctypes_start as u32, (self.ctypes.len() - ctypes_start) as u32),
             ret_ctype,
+            stack_pop,
         })
     }
 
@@ -447,7 +533,7 @@ impl ImportSpecs {
                     proto
                 }
             };
-            if let Some(mut spec) = self.place(library, proto, abi, false, dflt) {
+            if let Some(mut spec) = self.place(library, proto, abi, None, false, dflt) {
                 if f.name().is_none() {
                     spec.noreturn = false;
                     self.recognised.push((f.id(), self.own.len() as u32));
@@ -524,13 +610,63 @@ impl ImportSpecs {
     }
 }
 
+/// Whether a PE32 import DLL uses the Win32 `__stdcall` convention for its non-variadic exports
+/// (all Windows system/Win32 DLLs do; CRT DLLs use `__cdecl`).
+fn is_win32_stdcall_dll(dll: Option<&str>) -> bool {
+    let Some(dll) = dll else { return false };
+    let lower = dll.to_ascii_lowercase();
+    let stem = lower.strip_suffix(".dll").unwrap_or(&lower);
+    !(stem == "msvcrt"
+        || stem == "ucrtbase"
+        || stem.starts_with("msvcr")
+        || stem.starts_with("msvcp")
+        || stem.starts_with("vcruntime")
+        || stem.starts_with("api-ms-win-crt-"))
+}
+
 /// The register class and width of a C type passed in one register; `None` for what does not
 /// fit simply (records and arrays by value, `long double`, anything wider).
-fn classify(types: &TypeTable, _library: &Library, ty: TypeId, _abi: &AbiDesc) -> Option<(ValueClass, u16)> {
+fn classify(types: &TypeTable, _library: &Library, ty: TypeId, abi: &AbiDesc) -> Option<(ValueClass, u16)> {
+    let is_32 = abi.return_address_bytes == 4;
+    if is_32 {
+        let mut cur = ty;
+        while let Type::Typedef { name, to } = types.get(cur) {
+            let s = types.name(name);
+            if matches!(
+                s,
+                "SIZE_T"
+                    | "SSIZE_T"
+                    | "ULONG_PTR"
+                    | "LONG_PTR"
+                    | "UINT_PTR"
+                    | "INT_PTR"
+                    | "DWORD_PTR"
+                    | "WPARAM"
+                    | "LPARAM"
+                    | "LRESULT"
+                    | "uintptr_t"
+                    | "intptr_t"
+                    | "ptrdiff_t"
+                    | "size_t"
+                    | "ssize_t"
+                    | "HANDLE"
+                    | "HMODULE"
+                    | "HKEY"
+                    | "SC_HANDLE"
+                    | "HWND"
+            ) {
+                return Some((ValueClass::Int, 32));
+            }
+            cur = to;
+        }
+        if matches!(types.get(cur), Type::Int(fd_libdata::IntKind::SizeT | fd_libdata::IntKind::SSizeT)) {
+            return Some((ValueClass::Int, 32));
+        }
+    }
     match types.scalar(ty)? {
         Scalar::Int { bits, .. } if bits <= 64 => Some((ValueClass::Int, bits as u16)),
         Scalar::Float { bits } if bits == 32 || bits == 64 => Some((ValueClass::Float, bits as u16)),
-        Scalar::Pointer => Some((ValueClass::Pointer, 64)),
+        Scalar::Pointer => Some((ValueClass::Pointer, if is_32 { 32 } else { 64 })),
         _ => None,
     }
 }
@@ -791,6 +927,20 @@ impl CallResolver for Resolver<'_> {
             }),
             _ => None,
         }
+    }
+    fn stack_pop(&self, site: Va, target: Option<Va>) -> u16 {
+        if self.arch != Arch::X86 {
+            return 0;
+        }
+        if let Some(import) = self.program.import_at(site) {
+            return self.imports.get(import).map_or(0, |s| s.stack_pop);
+        }
+        let Some(target) = target else { return 0 };
+        let Some(id) = self.program.function_at(target) else { return 0 };
+        if let Some(import) = self.program.function(id).thunk_import() {
+            return self.imports.get(import).map_or(0, |s| s.stack_pop);
+        }
+        self.imports.func_stack_pop(id)
     }
 }
 

@@ -65,6 +65,11 @@ pub trait CallResolver {
     /// last instruction), `target` the static callee when known, `tail` whether it is a tail
     /// call. `None` keeps the ABI's defaults.
     fn resolve(&self, site: Va, target: Option<Va>, tail: bool) -> Option<CallSpec<'_>>;
+
+    /// Bytes popped from the stack by a callee on return (Win32 `stdcall` / `thiscall` / `fastcall` `ret imm16`).
+    fn stack_pop(&self, _site: Va, _target: Option<Va>) -> u16 {
+        0
+    }
 }
 
 /// Lifting options.
@@ -702,13 +707,14 @@ fn lift_call(lifter: &mut Lifter<'_, '_>, site: Option<&CallSite>, last_noreturn
     };
     let mut noreturn = site.is_some_and(|site| site.noreturn) || last_noreturn;
     let spec = lifter.resolver.and_then(|resolver| resolver.resolve(Va(ins.ip()), direct, false));
-    match spec {
+    let call_writes = match spec {
         None => {
             let (writes, clobbers) = (lifter.scratch.call_writes, lifter.scratch.call_clobbers);
             let site = SiteData::call(direct, noreturn, writes).with_clobbers(clobbers);
             let reads = core::mem::take(&mut lifter.scratch.call_reads);
             lifter.b.call(target, site, &reads, &[]);
             lifter.scratch.call_reads = reads;
+            writes
         }
         Some(spec) => {
             noreturn |= spec.noreturn;
@@ -718,13 +724,29 @@ fn lift_call(lifter: &mut Lifter<'_, '_>, site: Option<&CallSite>, last_noreturn
             let reads = lifter.spec_reads(spec.reads, false);
             lifter.b.call(target, site, &reads, &[]);
             lifter.scratch.site_reads = reads;
+            spec.writes
         }
-    }
+    };
     lifter.forget_registers();
     if noreturn {
         lifter.b.unreachable();
         Outcome::Terminated
     } else {
+        if lifter.bitness == 32 {
+            let stack_pop = lifter.resolver.map_or(0, |r| r.stack_pop(Va(ins.ip()), direct));
+            if stack_pop > 0 {
+                let sp = lifter.get(RSP);
+                let popped = lifter.c(Ty::I64, u64::from(stack_pop));
+                let sp = lifter.b.add(sp, popped);
+                lifter.set(RSP, sp);
+            }
+            if call_writes.contains(crate::regs::RAX) {
+                let raw = lifter.get(crate::regs::RAX);
+                let low = lifter.b.trunc(Ty::I32, raw);
+                let z = lifter.b.zext(Ty::I64, low);
+                lifter.set(crate::regs::RAX, z);
+            }
+        }
         Outcome::Continues
     }
 }

@@ -446,12 +446,19 @@ impl Printer<'_> {
     }
 
     fn hint_type(&mut self, hint: Option<TypeHint>, bits: u32) {
+        let ptr_bits = if self.input.abi.return_address_bytes == 4 {
+            32
+        } else {
+            u32::from(self.input.func.isa().ptr_bits)
+        };
         match hint {
             Some(TypeHint::Int { bits: hint_bits, signed: true }) if u32::from(hint_bits) == bits => {
                 self.out.push_str(signed_type(bits));
             }
             Some(TypeHint::Float) if matches!(bits, 32 | 64) => self.out.push_str(float_type(bits)),
-            Some(TypeHint::Ptr { pointee }) if bits == u32::from(self.input.func.isa().ptr_bits) => {
+            Some(TypeHint::Ptr { pointee })
+                if bits == ptr_bits || bits == u32::from(self.input.func.isa().ptr_bits) =>
+            {
                 self.pointer_type(pointee.unwrap_or(u32::MAX));
             }
             _ => self.out.push_str(unsigned_type(bits)),
@@ -479,7 +486,14 @@ impl Printer<'_> {
     }
 
     fn var_type(&mut self, var: &Var) {
-        let bits = var.ty.bits();
+        let mut bits = var.ty.bits();
+        if self.input.abi.return_address_bytes == 4
+            && bits == 64
+            && matches!(var.kind, VarKind::Input(reg) if reg.index() < 8)
+            && matches!(var.class, VarClass::Unsigned | VarClass::Signed)
+        {
+            bits = 32;
+        }
         match var.class {
             VarClass::Unsigned => self.out.push_str(unsigned_type(bits)),
             VarClass::Signed => self.out.push_str(signed_type(bits)),
@@ -629,7 +643,13 @@ impl Printer<'_> {
             self.var_type(&data);
             self.var_name(var);
             self.out.push_str("; // = ");
-            self.out.push_str(isa.reg_name(reg));
+            if self.input.abi.return_address_bytes == 4
+                && let Some(r32) = ["eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi"].get(reg.index())
+            {
+                self.out.push_str(r32);
+            } else {
+                self.out.push_str(isa.reg_name(reg));
+            }
             self.out.push_str(" at entry\n");
             declared = true;
         }

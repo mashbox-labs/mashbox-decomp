@@ -86,12 +86,23 @@ impl Lower<'_, '_> {
         t.var_need.clear();
         t.var_need.resize(self.ast.vars.len(), 0);
         let insts = || func.blocks().flat_map(|block| func.block_insts(block));
+        let is_win32 = self.abi.return_address_bytes == 4;
         for inst in insts() {
             let Some(var) = t.var[inst].expand() else { continue };
-            let narrowable = matches!(t.class[inst], Class::Var | Class::Param)
+            let win32_call_out = is_win32
+                && t.class[inst] == Class::Out
+                && func.op(inst) == Op::CallDef
+                && func.inst(inst).reg().index() < 16;
+            let narrowable = (matches!(t.class[inst], Class::Var | Class::Param) || win32_call_out)
                 && func.inst(inst).lane().is_scalar()
                 && func.ty(inst).bits() <= 128;
-            let need = if narrowable { t.need[inst] } else { u32::MAX };
+            let need = if win32_call_out {
+                t.need[inst].clamp(1, 32)
+            } else if narrowable {
+                t.need[inst]
+            } else {
+                u32::MAX
+            };
             let slot = &mut t.var_need[var.index()];
             *slot = (*slot).max(need);
         }

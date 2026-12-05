@@ -1914,7 +1914,7 @@ fn decide_result(
                 shape.reg = Some(reg);
                 shape.evidence = Evidence::Likely;
                 shape.forwarded = exits.forwarded.contains(reg);
-                shape.bits = result_bits(func, cfg, ctx, reg, walk);
+                shape.bits = result_bits(func, cfg, abi, ctx, reg, walk);
                 if Some(reg) == int {
                     let set = set_for_the_caller(func, cfg, abi, reg, marks, walk);
                     shape.weak = set == SetForCaller::No;
@@ -1935,7 +1935,7 @@ fn decide_result(
                 shape.reg = int;
                 shape.evidence = Evidence::Likely;
                 shape.forwarded = int.is_some_and(|r| exits.forwarded.contains(r));
-                shape.bits = int.map_or(0, |r| result_bits(func, cfg, ctx, r, walk));
+                shape.bits = int.map_or(0, |r| result_bits(func, cfg, abi, ctx, r, walk));
             }
             None => {}
         }
@@ -1964,7 +1964,7 @@ fn decide_result(
                 let reg = other_reg.unwrap_or(RegId(0));
                 shape.reg = Some(reg);
                 shape.forwarded = exits.forwarded.contains(reg);
-                shape.bits = result_bits(func, cfg, ctx, reg, walk);
+                shape.bits = result_bits(func, cfg, abi, ctx, reg, walk);
                 shape.weak = false;
                 by_demand = true;
             }
@@ -2013,7 +2013,12 @@ fn decide_result(
     // A likely narrow width (`uint8_t`: `mov al, 1` into a register) never hides what the rest
     // of the register holds when that is computed for the result.
     if let (ResultKind::Value, Some(reg), Evidence::Likely) = (shape.kind, shape.reg, shape.evidence) {
-        let full = func.isa().reg(reg).map_or(64, |d| d.bits);
+        let raw_full = func.isa().reg(reg).map_or(64, |d| d.bits);
+        let full = if abi.return_address_bytes == 4 && abi.int_results.contains(&reg) {
+            raw_full.min(32)
+        } else {
+            raw_full
+        };
         // (A general register only: a `float` or `double` in a vector register's low lane leaves
         // in the other lanes what the instruction kept, which this walk cannot tell apart.)
         if shape.bits != 0
@@ -2348,8 +2353,13 @@ fn float_result_at_every_exit(
 /// The width of the value returned in `reg`: the widest of what the exits put there, where a
 /// zero or sign extension (or an insertion into a vector register's low lane) counts with its
 /// source's width and a constant with the bits it needs (at least 32).
-fn result_bits(func: &Function, cfg: &Cfg, ctx: &InterfaceContext, reg: RegId, walk: &mut Walk) -> u16 {
-    let full = func.isa().reg(reg).map_or(64, |d| d.bits);
+fn result_bits(func: &Function, cfg: &Cfg, abi: &AbiDesc, ctx: &InterfaceContext, reg: RegId, walk: &mut Walk) -> u16 {
+    let raw_full = func.isa().reg(reg).map_or(64, |d| d.bits);
+    let full = if abi.return_address_bytes == 4 && abi.int_results.contains(&reg) {
+        raw_full.min(32)
+    } else {
+        raw_full
+    };
     let mut bits = 0u16;
     walk.visited.clear();
     walk.stack.clear();

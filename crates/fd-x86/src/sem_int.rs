@@ -609,6 +609,26 @@ impl Lifter<'_, '_> {
     }
 
     fn logic(&mut self, op: Op, store: bool) -> R {
+        if self.bitness == 32
+            && store
+            && op == Op::And
+            && self.ins.op0_kind() == OpKind::Register
+            && self.ins.op0_register() == Register::ESP
+            && matches!(self.ins.op1_kind(), OpKind::Immediate8to32 | OpKind::Immediate32)
+        {
+            let mask = (self.ins.immediate(1) as u32 as i32) as i64 as u64;
+            let sp = self.get(RSP);
+            let rhs = self.c(Ty::I64, mask);
+            let r64 = self.b.and(sp, rhs);
+            self.set(RSP, r64);
+            let r32 = self.b.trunc(Ty::I32, r64);
+            self.set_flag_const(CF, false);
+            self.set_flag_const(OF, false);
+            self.undef_flags(AF);
+            self.flags_zsp(r32);
+            self.flag_src = FlagSrc::Logic { r: r32 };
+            return Ok(());
+        }
         let (a, b) = self.read2()?;
         let r = self.b.binary(op, a, b);
         if store {

@@ -256,3 +256,134 @@ fn pe32_branches_direct_and_indirect_calls_lift_cleanly_without_unknowns() {
     assert!(!win.contains("0x401000  55"), "should not emit prologue before 0x401019, got:\n{win}");
     assert!(next.is_some(), "expected truncation at 256-byte window, got:\n{win}");
 }
+
+#[test]
+fn pe32_back_to_back_stdcall_and_loop_have_no_unset_uint64_or_unproven_stack() {
+    // 32-bit FPO/framed function calling a local stdcall helper TWICE (including in a loop)
+    // AND calling a 2-arg Win32 import (`KERNEL32.dll!WaitForSingleObject(HANDLE, DWORD)`).
+    // If stdcall stack cleanup or 4-byte Win32 import placement broke, this would emit
+    // `__unset(stack_c)`, `uint64_t`, or `unproven-stack`!
+    //
+    // Layout:
+    //   .text  RVA 0x1000 (file 0x200) -> VA 0x00401000
+    //   .rdata RVA 0x2000 (file 0x400) -> VA 0x00402000 (Import dir + IAT for KERNEL32.dll!WaitForSingleObject)
+    //     IAT slot for WaitForSingleObject @ VA 0x00402040 (RVA 0x2040)
+    //
+    // Main @ 0x401000 (frameless FPO stdcall `ret 8` — relies 100% on stdcall stack_pop!):
+    //   0x401000: push ebx                      ; 53
+    //   0x401001: push esi                      ; 56
+    //   0x401002: mov  esi, [esp+0xc]           ; 8b 74 24 0c   (a1 = handle)
+    //   0x401006: mov  ebx, [esp+0x10]          ; 8b 5c 24 10   (a2 = count)
+    //   loop @ 0x40100a:
+    //   0x40100a: push ebx                      ; 53
+    //   0x40100b: push esi                      ; 56
+    //   0x40100c: call 0x401030                 ; e8 1f 00 00 00 (local stdcall ret 8 -> pops 8!)
+    //   0x401011: dec  ebx                      ; 4b
+    //   0x401012: jne  0x40100a                 ; 75 f6
+    //   0x401014: push 0x3e8                    ; 68 e8 03 00 00 (dwMilliseconds = 1000)
+    //   0x401019: push esi                      ; 56             (hHandle = a1)
+    //   0x40101a: call dword ptr [0x00402040]   ; ff 15 40 20 40 00 (WaitForSingleObject -> stdcall pops 8!)
+    //   0x401020: pop  esi                      ; 5e
+    //   0x401021: pop  ebx                      ; 5b
+    //   0x401022: ret  8                        ; c2 08 00
+    //
+    // Helper @ 0x401030 (stdcall `ret 8`):
+    //   0x401030: mov  eax, [esp+4]             ; 8b 44 24 04
+    //   0x401034: add  eax, [esp+8]             ; 03 44 24 08
+    //   0x401038: ret  8                        ; c2 08 00
+    let code: &[u8] = &[
+        0x53, // 0x00 push ebx
+        0x56, // 0x01 push esi
+        0x8b, 0x74, 0x24, 0x0c, // 0x02 mov esi, [esp+0xc]
+        0x8b, 0x5c, 0x24, 0x10, // 0x06 mov ebx, [esp+0x10]
+        0x53, // 0x0a push ebx
+        0x56, // 0x0b push esi
+        0xe8, 0x1f, 0x00, 0x00, 0x00, // 0x0c call 0x401030
+        0x4b, // 0x11 dec ebx
+        0x75, 0xf6, // 0x12 jne 0x40100a
+        0x68, 0xe8, 0x03, 0x00, 0x00, // 0x14 push 1000
+        0x56, // 0x19 push esi
+        0xff, 0x15, 0x40, 0x20, 0x40, 0x00, // 0x1a call dword ptr [0x402040]
+        0x5e, // 0x20 pop esi
+        0x5b, // 0x21 pop ebx
+        0xc2, 0x08, 0x00, // 0x22 ret 8
+        0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, // 0x25..0x30 pad
+        // Helper @ 0x401030:
+        0x8b, 0x44, 0x24, 0x04, // 0x30 mov eax, [esp+4]
+        0x03, 0x44, 0x24, 0x08, // 0x34 add eax, [esp+8]
+        0xc2, 0x08, 0x00, // 0x38 ret 8
+    ];
+
+    let mut buf = vec![0u8; 0x600];
+    buf[0..2].copy_from_slice(b"MZ");
+    buf[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+    let pe = 0x80;
+    buf[pe..pe + 4].copy_from_slice(b"PE\0\0");
+    let coff = pe + 4;
+    buf[coff..coff + 2].copy_from_slice(&0x014cu16.to_le_bytes());
+    buf[coff + 2..coff + 4].copy_from_slice(&2u16.to_le_bytes()); // 2 sections
+    buf[coff + 16..coff + 18].copy_from_slice(&224u16.to_le_bytes());
+    buf[coff + 18..coff + 20].copy_from_slice(&0x0102u16.to_le_bytes());
+    let opt = coff + 20;
+    buf[opt..opt + 2].copy_from_slice(&0x010bu16.to_le_bytes());
+    buf[opt + 16..opt + 20].copy_from_slice(&0x1000u32.to_le_bytes());
+    buf[opt + 28..opt + 32].copy_from_slice(&0x0040_0000u32.to_le_bytes());
+    buf[opt + 32..opt + 36].copy_from_slice(&0x1000u32.to_le_bytes());
+    buf[opt + 36..opt + 40].copy_from_slice(&0x200u32.to_le_bytes());
+    buf[opt + 56..opt + 60].copy_from_slice(&0x3000u32.to_le_bytes());
+    buf[opt + 60..opt + 64].copy_from_slice(&0x200u32.to_le_bytes());
+    buf[opt + 68..opt + 70].copy_from_slice(&3u16.to_le_bytes());
+    buf[opt + 92..opt + 96].copy_from_slice(&16u32.to_le_bytes());
+    // Data directory 1 (Import): RVA 0x2000, size 40
+    let dirs = opt + 96;
+    buf[dirs + 8..dirs + 12].copy_from_slice(&0x2000u32.to_le_bytes());
+    buf[dirs + 12..dirs + 16].copy_from_slice(&40u32.to_le_bytes());
+
+    // Section 0: .text (RVA 0x1000, file 0x200)
+    let sh0 = opt + 224;
+    buf[sh0..sh0 + 5].copy_from_slice(b".text");
+    buf[sh0 + 8..sh0 + 12].copy_from_slice(&0x100u32.to_le_bytes());
+    buf[sh0 + 12..sh0 + 16].copy_from_slice(&0x1000u32.to_le_bytes());
+    buf[sh0 + 16..sh0 + 20].copy_from_slice(&0x200u32.to_le_bytes());
+    buf[sh0 + 20..sh0 + 24].copy_from_slice(&0x200u32.to_le_bytes());
+    buf[sh0 + 36..sh0 + 40].copy_from_slice(&0x6000_0020u32.to_le_bytes());
+
+    // Section 1: .rdata (RVA 0x2000, file 0x400)
+    let sh1 = sh0 + 40;
+    buf[sh1..sh1 + 6].copy_from_slice(b".rdata");
+    buf[sh1 + 8..sh1 + 12].copy_from_slice(&0x100u32.to_le_bytes());
+    buf[sh1 + 12..sh1 + 16].copy_from_slice(&0x2000u32.to_le_bytes());
+    buf[sh1 + 16..sh1 + 20].copy_from_slice(&0x200u32.to_le_bytes());
+    buf[sh1 + 20..sh1 + 24].copy_from_slice(&0x400u32.to_le_bytes());
+    buf[sh1 + 36..sh1 + 40].copy_from_slice(&0x4000_0040u32.to_le_bytes());
+
+    buf[0x200..0x200 + code.len()].copy_from_slice(code);
+
+    // Import descriptor at .rdata + 0x00 (RVA 0x2000, file 0x400):
+    //   OriginalFirstThunk (ILT) = 0x2030, Name = 0x2050 ("KERNEL32.dll"), FirstThunk (IAT) = 0x2040
+    let idata = 0x400;
+    buf[idata..idata + 4].copy_from_slice(&0x2030u32.to_le_bytes());
+    buf[idata + 12..idata + 16].copy_from_slice(&0x2050u32.to_le_bytes());
+    buf[idata + 16..idata + 20].copy_from_slice(&0x2040u32.to_le_bytes());
+    // ILT at +0x30 & IAT at +0x40 point to Hint/Name at RVA 0x2060
+    buf[idata + 0x30..idata + 0x34].copy_from_slice(&0x2060u32.to_le_bytes());
+    buf[idata + 0x40..idata + 0x44].copy_from_slice(&0x2060u32.to_le_bytes());
+    buf[idata + 0x50..idata + 0x50 + 13].copy_from_slice(b"KERNEL32.dll\0");
+    buf[idata + 0x60..idata + 0x62].copy_from_slice(&0u16.to_le_bytes());
+    buf[idata + 0x62..idata + 0x62 + 20].copy_from_slice(b"WaitForSingleObject\0");
+
+    let image = Image::parse(buf).expect("PE32 image with imports should parse");
+    assert_eq!(image.imports().len(), 1);
+    let session = Session::from_image(image, &Options::default(), Default::default())
+        .expect("PE32 session should open");
+    let main_id = session.program().function_at(fd_core::Va(0x0040_1000)).expect("main function");
+    let mut worker = Worker::default();
+    let out = session.decompile_one(main_id, &mut worker, &FuncOptions::default());
+    let c = out.text.to_string();
+    eprintln!("=== PE32 STDCALL + IMPORT LOOP C ===\n{c}");
+    assert!(!c.contains("__unset("), "expected ZERO __unset(...) on Win32 stack args, got:\n{c}");
+    assert!(!c.contains("unproven-stack"), "expected ZERO unproven-stack on FPO stdcall loop, got:\n{c}");
+    assert!(!c.contains("uint64_t"), "expected ZERO uint64_t on 32-bit Win32 code, got:\n{c}");
+    assert!(c.contains("WaitForSingleObject"), "expected named Win32 import call, got:\n{c}");
+    assert!(c.contains("1000") || c.contains("0x3e8"), "expected 2nd arg 1000 passed cleanly to WaitForSingleObject, got:\n{c}");
+}

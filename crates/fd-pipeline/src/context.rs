@@ -77,21 +77,31 @@ impl AnalysisFacts {
             }
         }
         let mut cookie_checks = Vec::new();
-        // A statically linked `__security_check_cookie` has no name. MSVC's (gs_support, amd64)
-        // starts by comparing its argument with the cookie: `cmp rcx, [__security_cookie]`.
-        if image.arch() == Arch::X86_64
+        // A statically linked `__security_check_cookie` has no name. MSVC's starts by comparing
+        // its argument with the cookie: `cmp rcx, [__security_cookie]` (x64) or
+        // `cmp ecx, [__security_cookie]` (x86).
+        if image.arch().is_x86()
             && let Some(cookie) = image.security_cookie()
         {
+            let bitness = image.arch().bitness();
             for function in program.functions() {
                 let entry = function.entry();
                 let Some(bytes) = image.bytes_from(entry.0) else { continue };
-                let mut decoder = Decoder::with_ip(64, bytes, entry.0, DecoderOptions::NONE);
+                let mut decoder = Decoder::with_ip(bitness, bytes, entry.0, DecoderOptions::NONE);
                 let first = decoder.decode();
-                if first.code() == Code::Cmp_r64_rm64
-                    && first.op0_register() == Register::RCX
-                    && first.is_ip_rel_memory_operand()
-                    && first.ip_rel_memory_address() == cookie
-                {
+                let matched = if bitness == 64 {
+                    first.code() == Code::Cmp_r64_rm64
+                        && first.op0_register() == Register::RCX
+                        && first.is_ip_rel_memory_operand()
+                        && first.ip_rel_memory_address() == cookie
+                } else {
+                    first.code() == Code::Cmp_r32_rm32
+                        && first.op0_register() == Register::ECX
+                        && first.memory_base() == Register::None
+                        && first.memory_index() == Register::None
+                        && first.memory_displacement64() == cookie
+                };
+                if matched {
                     cookie_checks.push(entry);
                 }
             }

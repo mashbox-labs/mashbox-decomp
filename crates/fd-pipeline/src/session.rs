@@ -363,6 +363,7 @@ impl Session {
             )
         };
         let mut imports = ImportSpecs::build(&image, library, abi);
+        imports.compute_func_stack_pops(&image, &program);
         imports.recognise_helpers(&program, analysis.cookie_checks(), abi);
         let own_protos = imports.own_prototypes(&program, &image, library, abi, libsig.as_ref());
         let through_rax: Vec<Va> = program
